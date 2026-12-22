@@ -5,9 +5,15 @@ official TURTLE implementation:
   https://github.com/Ascend-Research/Turtle/blob/main/basicsr/models/archs/turtle_arch.py
 The differences required by this project are:
   * only the local `search_window x search_window` patch neighbourhood is
-    considered (instead of a global/local-L1 mask),
-  * Top-k is applied per query patch within each history frame with invalid
-    candidates masked before softmax,
+    considered; State Align gathers the `window_size^2` (25 for 5x5) candidate
+    patches per query patch and computes similarity only against those
+    candidates (no N x N similarity matrix is formed in the forward path),
+  * Top-k semantics: Top-k is applied independently for every
+    (query patch, attention head, history frame). With history_length=L each
+    query patch can therefore contribute up to L * topk local matches (one
+    aligned feature map per history frame, later fused by FHR). Invalid /
+    out-of-window candidates are masked before softmax; at boundaries where the
+    valid candidate count is smaller than topk, all valid candidates are used,
   * aligned patches are reconstructed per history frame and fused by a
     patch-token Frame History Router,
   * one CHM is instantiated per Cascade so parameters are never shared.
@@ -61,7 +67,23 @@ def _unpatchify(tokens: torch.Tensor, patch_size: int, channels: int, hp: int, w
 
 
 class LocalStateAlign(nn.Module):
-    """Local patch alignment between current and past bottleneck features."""
+    """Local patch alignment between current and past bottleneck features.
+
+    Each query patch at grid coordinate (a, b) only inspects the
+    `search_window x search_window` candidate patches centred at (a, b)
+    (clipped at borders) in every history frame. Similarity and value
+    aggregation are computed directly over these gathered candidates.
+
+    Top-k is defined per (query patch, head, history frame): for L history
+    frames, each query patch produces one Top-k fused feature map per history
+    frame (up to L distinct sets of candidates, i.e. at most L * topk matched
+    patches in total), and the Frame History Router fuses the aligned maps.
+    The weighted Value fusion performed here only aggregates local candidate
+    patches within the same history frame; its patch results are reassembled
+    (unpatchified) into a full feature map per history frame. Cross-frame
+    fusion happens later in FrameHistoryRouter, using current-feature queries
+    and these full aligned history maps.
+    """
 
     def __init__(
             self,
@@ -87,13 +109,40 @@ class LocalStateAlign(nn.Module):
         self.v_proj = nn.Conv2d(dim, dim, kernel_size=1, bias=bias)
 
     def local_window_mask(self, hp: int, wp: int, device: torch.device) -> torch.Tensor:
-        """Boolean [N, N] mask: True iff |da| <= radius and |db| <= radius."""
+        """Boolean [N, N] mask: True iff |da| <= radius and |db| <= radius.
+
+        Kept for diagnostics/tests. The forward path does not use an N x N
+        similarity matrix; it gathers candidates with `local_candidate_index`.
+        """
         ys, xs = torch.meshgrid(
             torch.arange(hp, device=device), torch.arange(wp, device=device), indexing='ij',
         )
         coords = torch.stack([ys, xs], dim=-1).reshape(-1, 2)
         diff = (coords[:, None, :] - coords[None, :, :]).abs()
         return (diff[..., 0] <= self.radius) & (diff[..., 1] <= self.radius)
+
+    def local_candidate_index(self, hp: int, wp: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        """Map every query patch to its local candidate patch indices.
+
+        Returns:
+            cand_idx: LongTensor [N, window_size^2] of flattened patch indices
+                (out-of-bounds slots are clipped to index 0 and marked invalid).
+            cand_valid: BoolTensor [N, window_size^2], True for in-bounds slots.
+        """
+        ys, xs = torch.meshgrid(
+            torch.arange(hp, device=device), torch.arange(wp, device=device), indexing='ij',
+        )
+        ys = ys.reshape(-1)
+        xs = xs.reshape(-1)
+        offsets = torch.arange(-self.radius, self.radius + 1, device=device)
+        dy, dx = torch.meshgrid(offsets, offsets, indexing='ij')
+        cand_y = ys[:, None] + dy.reshape(1, -1)
+        cand_x = xs[:, None] + dx.reshape(1, -1)
+        valid = (cand_y >= 0) & (cand_y < hp) & (cand_x >= 0) & (cand_x < wp)
+        safe_y = cand_y.clamp(0, hp - 1)
+        safe_x = cand_x.clamp(0, wp - 1)
+        cand_idx = torch.where(valid, safe_y * wp + safe_x, torch.zeros_like(safe_y))
+        return cand_idx, valid
 
     def forward(
             self,
@@ -114,17 +163,25 @@ class LocalStateAlign(nn.Module):
 
         p = self.patch_size
         q_map = self.q_proj(current)
-        q_tok, (hp, wp, _) = _patchify(q_map, p, self.num_heads)
+        q_tok, (hp, wp, _) = _patchify(q_map, p, self.num_heads)  # [B, heads, N, D]
         num_patches = hp * wp
 
-        window_mask = self.local_window_mask(hp, wp, current.device)  # [N, N]
-        window_mask = window_mask.view(1, 1, num_patches, num_patches)
-        k_eff = min(self.topk, num_patches)
+        # Build local candidate indices [N, W^2]; only these candidates are gathered.
+        cand_idx, cand_valid = self.local_candidate_index(hp, wp, current.device)
+        window_candidates = cand_idx.shape[1]  # search_window^2, 25 for 5x5
+        cand_valid_view = cand_valid.view(1, 1, num_patches, window_candidates)
+        k_eff = min(self.topk, window_candidates)
         scale = math.sqrt(q_tok.shape[-1])
+
+        window_mask = None
+        if return_attn:
+            window_mask = self.local_window_mask(hp, wp, current.device).view(1, 1, num_patches, num_patches)
 
         aligned: list[torch.Tensor] = []
         attn_weights: list[torch.Tensor] = []
         topk_indices: list[torch.Tensor] = []
+        topk_weights: list[torch.Tensor] = []
+        local_sim_list: list[torch.Tensor] = []
         for h_feat in history:
             if h_feat.shape != current.shape:
                 raise ValueError(
@@ -135,28 +192,59 @@ class LocalStateAlign(nn.Module):
             if meta != (hp, wp, q_tok.shape[-1] // (p * p)):
                 raise ValueError('History feature patch grid does not match current feature grid')
 
-            # Scaled dot-product similarity, restricted to the local window.
-            sim = torch.matmul(q_tok, k_tok.transpose(-2, -1)) / scale  # [B, heads, N, N]
-            sim = sim.masked_fill(~window_mask, float('-inf'))
+            # Gather the W^2 local candidate patches for each query patch:
+            # k_cand / v_cand: [B, heads, N, W^2, D].
+            k_cand = k_tok[:, :, cand_idx, :]
+            # Scaled dot-product similarity against only W^2 candidates:
+            # [B, heads, N, 1, D] @ [B, heads, N, D, W^2] -> [B, heads, N, W^2].
+            sim = torch.matmul(q_tok.unsqueeze(-2), k_cand.transpose(-2, -1)).squeeze(-2) / scale
+            sim = sim.masked_fill(~cand_valid_view, float('-inf'))
 
-            top_scores, top_idx = torch.topk(sim, k=k_eff, dim=-1)  # [B, heads, N, k_eff]
+            # Top-k per (query patch, head, history frame), selecting candidate slots.
+            top_scores, top_slot = torch.topk(sim, k=k_eff, dim=-1)  # [B, heads, N, k_eff]
             weights = torch.softmax(top_scores, dim=-1)
-            # Invalid candidates were assigned -inf, so their softmax weight is exactly 0.
-            full_weights = torch.zeros_like(sim).scatter(-1, top_idx, weights)
-            aligned_tok = torch.matmul(full_weights, v_tok)  # [B, heads, N, D]
+            # Invalid candidate slots have -inf scores -> exactly zero softmax weight.
+            # (At boundaries with valid candidates < topk those slots get weight 0.)
+
+            # Map selected candidate slots to actual history patch indices [B, heads, N, k_eff].
+            cand_idx_view = cand_idx.view(1, 1, num_patches, window_candidates)
+            top_patch_idx = cand_idx_view.expand(
+                b, self.num_heads, num_patches, window_candidates).gather(-1, top_slot)
+
+            # Weighted value fusion directly from the history tokens (no N x N matrix
+            # and no full [B, heads, N, W^2, D] value candidate tensor).
+            v_expanded = v_tok.unsqueeze(2).expand(
+                b, self.num_heads, num_patches, num_patches, v_tok.shape[-1])  # [B, H, Nq, Ntok, D] view
+            gather_index = top_patch_idx.unsqueeze(-1).expand(
+                -1, -1, -1, -1, v_tok.shape[-1])
+            top_v = torch.gather(v_expanded, 3, gather_index)  # [B, heads, N, k_eff, D]
+            aligned_tok = (weights.unsqueeze(-1) * top_v).sum(dim=-2)  # [B, heads, N, D]
             aligned_map = _unpatchify(aligned_tok, p, c, hp, wp)
             aligned.append(aligned_map)
 
             if return_attn:
+                # Debug-only full weight matrix is built lazily here;
+                # the normal forward path never creates an N x N score matrix.
+                full_weights = torch.scatter_add(
+                    torch.zeros((b, self.num_heads, num_patches, num_patches),
+                                dtype=weights.dtype, device=weights.device),
+                    dim=-1, index=top_patch_idx, src=weights,
+                )
                 attn_weights.append(full_weights)
-                topk_indices.append(top_idx)
+                topk_indices.append(top_patch_idx)
+                topk_weights.append(weights)
+                local_sim_list.append(sim)
 
         if return_attn:
             attn_info = {
                 'weights': attn_weights,
                 'topk_indices': topk_indices,
+                'topk_weights': topk_weights,
+                'local_sim': local_sim_list,
+                'candidate_valid': cand_valid,
                 'window_mask': window_mask,
                 'num_patches': num_patches,
+                'num_candidates': window_candidates,
                 'grid': (hp, wp),
             }
             return aligned, attn_info
@@ -276,11 +364,17 @@ class CausalHistoryModel(nn.Module):
 
         attn_info = {}
         if self.use_state_align and self.state_align is not None:
+            # State Align handles each history frame independently: every query
+            # patch fuses its Top-k local Value patches, and all patch results are
+            # reassembled into one full aligned feature map per history frame.
             aligned, attn_info = self.state_align(current, history, return_attn=True)
         else:
             aligned = list(history)
 
         if self.use_fhr and self.router is not None:
+            # Cross-frame fusion happens only here: the Frame History Router uses
+            # current-frame queries and the full aligned feature maps from all
+            # valid history frames as keys/values.
             g = self.router(current, aligned)
         else:
             g = torch.stack(aligned, dim=0).mean(dim=0)

@@ -29,7 +29,7 @@ class StreamingCHM(nn.Module):
     (K detached bottleneck features) is pushed exactly once after the last cascade.
     """
 
-    BOTTLENECK_CHANNELS = 32
+    BOTTLENECK_CHANNELS = 16
 
     def __init__(
             self,

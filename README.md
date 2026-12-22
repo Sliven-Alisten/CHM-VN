@@ -751,20 +751,22 @@ README 中应明确区分已经运行通过的测试、仅在合成数据上完�
 |---|---|
 | `src/streaming_chm/fft_sense.py` | 中心化正交 FFT、单层/多线圈 SENSE 前向与伴随算子、仅用当前帧已测中心校准线的灵敏度图估计 |
 | `src/streaming_chm/cg.py` | 批量复数 CG（逐样本收敛控制、非正曲率/非有限值报错、保留梯度） |
-| `src/streaming_chm/chm.py` | 轻量化局部 CHM：`5×5` 邻域 State Align + 每历史帧独立 Top-k + patch-token Frame History Router，结构参考 [TURTLE](https://github.com/Ascend-Research/Turtle/blob/main/basicsr/models/archs/turtle_arch.py) 并按本文档改为局部窗口与逐帧 Top-k |
-| `src/streaming_chm/unet.py` | 单通道 historyless U-Net 编码器（Stem 16 / Down1 24 / Down2+Backbone 32）与每 Cascade 独立解码头 |
+| `src/streaming_chm/chm.py` | 轻量化局部 CHM：按局部候选索引 gather 的 `5×5` State Align（仅对 25 个候选计算相似度与融合，正常前向不构造 `N×N` 相似度矩阵）+ 每 `(query patch, head, history frame)` 独立 Top-k + patch-token Frame History Router，结构参考 [TURTLE](https://github.com/Ascend-Research/Turtle/blob/main/basicsr/models/archs/turtle_arch.py) 并按本文档改为局部窗口与逐帧 Top-k |
+| `src/streaming_chm/unet.py` | 单通道 historyless U-Net：按第 4.2 节编码器定义 Down1 stride2 `1→4`、Down2 stride2 `4→16`、Bottleneck 两个双卷积残差块（16 通道），不添加 Stem；解码器对称上采样 + skip 融合 + 1×1 线性头 |
 | `src/streaming_chm/history.py` | 帧级 FIFO 历史状态、`FrameHistory`（入队 detach、切换序列清空、无效帧不入队） |
 | `src/streaming_chm/model.py` | `StreamingCHM`：每 Cascade 独立 `CHM_k`、可学习 `rho_k`/`lambda_k`、`step` 与 `forward_sequence` |
 | `src/streaming_chm/data.py` | LabMRI HDF5 数据适配、复用 CineVN `GROMaskFunc` 的 GRO 掩码、按 volume 划分、观测数据准备 |
 | `src/streaming_chm/losses.py`、`metrics.py` | 幅度 L1 监督、归一化 k-space 残差监控、L1/PSNR/SSIM/NRMSE 指标 |
 | `configs/streaming_chm.yaml` | 默认配置（字段对应第 8.2 节） |
 | `run_streaming_chm.py` | 统一入口：`check` / `train` / `evaluate`，支持 `--set key=value` 覆盖配置 |
-| `tests/test_streaming_chm.py` | 26 项 `unittest` 测试（无新增测试依赖） |
+| `tests/test_streaming_chm.py` | 28 项 `unittest` 测试（无新增测试依赖） |
 
 实现约定补充：
 - GRO 掩码直接调用 CineVN 的 `GROMaskFunc`，`acceleration=8`、`sampling_type=gro`；掩码种子为 `sha256(f"{mask_seed}:{volume_id}:{'fixed'|epoch}")` 前 8 位十六进制对 `2^31-1` 取模。验证/测试使用 `epoch=fixed`，训练按 epoch 变化；该种子及配置写入 `runs/.../config.yaml`、checkpoint 与评估 JSON。
 - 灵敏度图只由当前帧 `mask * kData` 的中心 `calib_lines` 条相位编码线低分辨率重建并平滑、RSS 归一化，不读取全采样参考图或未来帧。
-- 单通道 U-Net 内部通道采用第 4.4 节表格的 `1 → 16 → 24 → 32`；Bottleneck `32×112×64` 可被 `patch_size=8` 整除，不整除时抛出配置错误。
+- 单通道 U-Net 按第 4.2 节编码器定义实现：`Input 1×448×256 → Down1 stride2 1→4（4×224×128）→ Down2 stride2 4→16（16×112×64）→ Backbone 两个双卷积残差块（16×112×64）`，不添加 Stem，Bottleneck 为 16 通道，因此 CHM 的 `dim=16`（4 头，每头 4 通道）。解码器对应为：Up1 上采样 `16→4` 并拼接 Down1 特征（4 通道），Up2 上采样到原尺寸并拼接输入幅度（1 通道），Head 为 `1×1` 卷积 `4→1` 输出单通道幅度修正量。注意 README 第 4.4 节表格中仍保留旧的 `Stem 16→24→32` 描述，与第 4.2 节不一致；当前实现以第 4.2 节为准，4.4 节表格待同步。
+- State Align 的计算局部化：`local_candidate_index` 为每个 Query patch 生成 `search_window^2`（5×5 时 25 个）候选 patch 索引与越界有效标记，前向只对这些候选计算相似度、Top-k 与加权 Value 融合；`return_attn=True` 的完整 `N×N` 权重矩阵仅作测试/诊断用，在正常前向路径中不构造。默认配置下每个历史帧每个头相似度分数由 `112×112=12544` 降为 `112×25=2800`（Router 仍为 patch-token 全局注意力，整体复杂度并非等比例下降）。
+- Top-k 语义明确为：对每个 `(Query patch, attention head, 历史帧)` 独立取 Top-k（默认 `k=5`）。State Align 仅在当前历史帧的局部候选内做加权 Value 融合，并把全部 patch 结果还原（unpatchify）为该历史帧的一张完整对齐特征图；此处不做跨历史帧融合。当 `history_length=L=2` 时，每个 Query patch 在每个注意力头中最多可汇总 `L×k=10` 个局部匹配候选。最终跨帧融合在 Frame History Router 中完成：用当前 Bottleneck 特征生成 Q，用各历史帧对齐特征图生成 K/V 进行路由/注意力融合，再经 `W_O` 残差注入当前特征。边界有效候选少于 `k` 时使用实际有效候选（无效槽位在 Softmax 前被屏蔽，权重严格为 0）。
 
 ### 13.2 运行命令
 
@@ -781,8 +783,8 @@ python run_streaming_chm.py evaluate --checkpoint runs/streaming_chm/checkpoints
 
 ### 13.3 已运行通过的测试（环境：RTX 4060 Laptop GPU / CUDA，PyTorch 2.0.1+cu118，Python 3.10.22）
 
-- `python -m unittest tests.test_streaming_chm -v`：**26 项全部通过**，覆盖数据读取与真实 HDF5 FFT/RSS 一致性、GRO 掩码复用与确定性、volume 级划分、未测位置/未来帧不影响当前测量与灵敏度图、FFT 往返、SENSE 伴随误差 `<1e-5`、CG 解析解一致、混合零残差 batch 与逐样本一致、非正曲率报错、CHM 局部 `5×5` 窗口/边界裁剪/Top-k=5/越界屏蔽/历史为空旁路/参数按 Cascade 不共享、FIFO 每帧只入队一次且 detach/无效帧不入队/切换序列清空、`step` 与 `forward_sequence` 一致、从预处理开始扰动未来帧时当前及更早帧输出不变、CHM 开关行为、连续 3 帧反向传播梯度有限且编码器/各解码头/各 CHM/各 `rho_k` 均有有限非零梯度、真实示例 `[1,15,448,256]` 全序列前向。
-- `run_streaming_chm.py check`：真实数据 `ifft2c` 与 `image_coil` 相对误差 `1.40e-7`，RSS 与 `image_sos` 相对误差 `5.15e-8`；默认模型参数量 `149,410`；首帧输出形状 `[1,448,256]` 且有限；GRO 每帧 32 条相位线（256/8）。
+- `python -m unittest tests.test_streaming_chm -v`：**28 项全部通过**，覆盖数据读取与真实 HDF5 FFT/RSS 一致性、GRO 掩码复用与确定性、volume 级划分、未测位置/未来帧不影响当前测量与灵敏度图、FFT 往返、SENSE 伴随误差 `<1e-5`、CG 解析解一致、混合零残差 batch 与逐样本一致、非正曲率报错、U-Net 编码器严格符合第 4.2 节（无 Stem，`1→4→16` 加两个 16 通道残差块，Bottleneck 16 通道）、CHM 局部 `5×5` 窗口/边界裁剪/Top-k=5/越界屏蔽/历史为空旁路/参数按 Cascade 不共享、局部候选 gather 的 `local_sim` 形状 `[B, heads, N, 25]` 且与完整掩码参考实现的输出数值等价、FIFO 每帧只入队一次且 detach/无效帧不入队/切换序列清空、`step` 与 `forward_sequence` 一致、从预处理开始扰动未来帧时当前及更早帧输出不变、CHM 开关行为、连续 3 帧反向传播梯度有限且编码器/各解码头/各 CHM/各 `rho_k` 均有有限非零梯度、真实示例 `[1,15,448,256]` 全序列前向。
+- `run_streaming_chm.py check`：真实数据 `ifft2c` 与 `image_coil` 相对误差 `1.40e-7`，RSS 与 `image_sos` 相对误差 `5.15e-8`；默认模型参数量 `20,382`；首帧输出形状 `[1,448,256]` 且有限；GRO 每帧 32 条相位线（256/8）。
 
 ### 13.4 真实示例数据冒烟实验（仅冒烟，不构成性能结论）
 
@@ -790,10 +792,10 @@ python run_streaming_chm.py evaluate --checkpoint runs/streaming_chm/checkpoints
 
 | 版本 | 参数量 | 首帧延迟(ms) | 稳态单帧(ms) | 吞吐(fps) | 峰值显存(MB) | mag_l1 | PSNR | SSIM | NRMSE | kspace_residual |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| CHM（history=2） | 149,410 | 227.76 | 38.44 | 19.59 | 433.73 | 471.60 | 17.364 | 0.5501 | 0.7673 | 0.005491 |
-| 无 CHM | 124,342 | 210.57 | 22.94 | 28.21 | 433.63 | 471.60 | 17.365 | 0.5501 | 0.7672 | 0.005491 |
+| CHM（history=2） | 20,382 | 207.16 | 67.38 | 13.04 | 433.25 | 471.77 | 17.364 | 0.5495 | 0.7673 | 0.005494 |
+| 无 CHM | 13,218 | 218.76 | 46.90 | 17.14 | 433.21 | 471.77 | 17.364 | 0.5495 | 0.7673 | 0.005494 |
 
-说明：仅 2 epoch × 5 帧的训练远未收敛，两版本指标基本一致，不能据此判断 CHM 的重建收益；本表只验证了训练/评估流程可运行、指标与资源开销可记录。该设备上 CHM 带来约 20% 参数量增加与约 67% 稳态单帧延迟增加，可作为后续消融的基线记录。
+说明：仅 2 epoch × 5 帧的训练远未收敛，两版本指标基本一致，不能据此判断 CHM 的重建收益；本表只验证了训练/评估流程可运行、指标与资源开销可记录。将 State Align 改为局部候选 gather 后，模型输出与优化前数值等价（测试验证），说明局部化改写没有改变模型语义；每个历史帧每个头的匹配相似度计算量由 `N²=12544` 降为 `N×25=2800`，但 Router 仍为 patch-token 全局注意力，且 gather 有额外显存带宽开销，整体延迟不会等比例下降。本次为单次测量，GPU 频率/预热对延迟影响明显（同一设备此前重复测量已出现数倍波动），延迟数据仅作流程记录，不用于性能结论；正式对比需要预热并多次统计。
 
 ### 13.5 仍未验证的内容
 
@@ -801,5 +803,6 @@ python run_streaming_chm.py evaluate --checkpoint runs/streaming_chm/checkpoints
 - 真实具有时间维度的动态/电影 MRI 数据上的时间保真度与收益；
 - 原始 CineVN 预训练模型在同一数据上的重跑（其输入需要 OCMR 风格 ISMRMRD/预处理产物，本次未改原流程，故未运行该对比）；
 - 多 Cascade/CG 次数/共享策略/`history_length`/局部与全局搜索等第 10 节消融实验；
+- 所有历史帧合并后统一 Top-k（global Top-k）与当前“每历史帧独立 Top-k”的消融对比（当前默认按 README 4.3 节保持每历史帧独立 Top-k，未实现 global Top-k 开关）；
 - 相位修正、复数输出头、真实复数参考标签与 `\perp`-loss；
 - 其他 GPU/CPU 型号与多卡 DDP 行为。

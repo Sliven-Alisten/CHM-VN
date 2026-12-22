@@ -223,6 +223,39 @@ class TestOperatorsAndCG(unittest.TestCase):
             complex_cg(lambda v: -v, rhs, x0, steps=1)
 
 
+class TestUnetArchitecture(unittest.TestCase):
+    def test_encoder_matches_readme_4_2_definition_without_stem(self):
+        from streaming_chm.unet import DoubleConvResBlock, SingleChannelDecoder, SingleChannelEncoder
+        enc = SingleChannelEncoder().to(DEVICE)
+        dec = SingleChannelDecoder().to(DEVICE)
+        module_names = [name.lower() for name, _ in enc.named_modules()]
+        self.assertFalse(any('stem' in name for name in module_names))
+
+        down1_conv = enc.down1[0]
+        down2_conv = enc.down2[0]
+        self.assertEqual((down1_conv.in_channels, down1_conv.out_channels), (1, 4))
+        self.assertEqual(tuple(down1_conv.stride), (2, 2))
+        self.assertEqual((down2_conv.in_channels, down2_conv.out_channels), (4, 16))
+        self.assertEqual(tuple(down2_conv.stride), (2, 2))
+        self.assertEqual(len(enc.backbone), 2)
+        for block in enc.backbone:
+            self.assertIsInstance(block, DoubleConvResBlock)
+            self.assertEqual(block.conv1.in_channels, 16)
+            self.assertEqual(block.conv1.out_channels, 16)
+
+        mag = torch.randn(2, 1, 64, 32, device=DEVICE)
+        bottleneck, skips = enc(mag)
+        self.assertEqual(bottleneck.shape, (2, 16, 16, 8))
+        self.assertEqual(skips[0].shape, (2, 1, 64, 32))
+        self.assertEqual(skips[1].shape, (2, 4, 32, 16))
+        delta_mag = dec(bottleneck, skips)
+        self.assertEqual(delta_mag.shape, (2, 1, 64, 32))
+
+        model = _small_model()
+        self.assertEqual(model.BOTTLENECK_CHANNELS, 16)
+        self.assertEqual(model.chms[0].dim, 16)
+
+
 class TestCHM(unittest.TestCase):
     def test_local_window_topk_and_masking(self):
         torch.manual_seed(0)
@@ -251,6 +284,43 @@ class TestCHM(unittest.TestCase):
             counts = info['window_mask'].sum(dim=-1)
             self.assertLessEqual(int(counts.max().item()), 25)
             self.assertGreaterEqual(int(counts.min().item()), 9)
+        # The forward path computes similarity only against gathered W^2=25 candidates,
+        # not against all N patches.
+        self.assertEqual(info['num_candidates'], 25)
+        self.assertEqual(info['local_sim'][0].shape, (1, 4, 64, 25))
+        self.assertEqual(info['candidate_valid'].shape, (64, 25))
+        self.assertTrue(bool(info['candidate_valid'].any(dim=-1).all()))
+
+    def test_local_gather_matches_full_masked_reference(self):
+        from streaming_chm.chm import _patchify, _unpatchify
+        torch.manual_seed(3)
+        dim, p, heads, topk = 32, 8, 4, 5
+        state_align = CausalHistoryModel(
+            dim=dim, patch_size=p, search_window=5, topk=topk, history_length=2,
+            num_heads=heads, use_fhr=False,
+        ).state_align
+        state_align = state_align.to(DEVICE)
+        state_align.eval()
+        # 4x4 patch grid (N=16) so a full N x N reference is small enough for comparison
+        current = torch.randn(1, dim, 32, 32, device=DEVICE)
+        history = [torch.randn(1, dim, 32, 32, device=DEVICE) for _ in range(2)]
+        with torch.no_grad():
+            aligned, info = state_align(current, history, return_attn=True)
+        hp, wp = 4, 4
+        num_patches = hp * wp
+        self.assertEqual(info['local_sim'][0].shape, (1, heads, num_patches, 25))
+        q_tok, _ = _patchify(state_align.q_proj(current), p, heads)
+        window_mask = state_align.local_window_mask(hp, wp, current.device).view(1, 1, num_patches, num_patches)
+        for i, h_feat in enumerate(history):
+            k_tok, _ = _patchify(state_align.k_proj(h_feat), p, heads)
+            v_tok, _ = _patchify(state_align.v_proj(h_feat), p, heads)
+            sim_full = torch.matmul(q_tok, k_tok.transpose(-2, -1)) / math.sqrt(q_tok.shape[-1])
+            sim_full = sim_full.masked_fill(~window_mask, float('-inf'))
+            top_scores, top_idx = torch.topk(sim_full, k=min(topk, num_patches), dim=-1)
+            weights = torch.softmax(top_scores, dim=-1)
+            full_weights = torch.zeros_like(sim_full).scatter(-1, top_idx, weights)
+            ref_map = _unpatchify(torch.matmul(full_weights, v_tok), p, dim, hp, wp)
+            self.assertTrue(torch.allclose(aligned[i], ref_map, atol=1e-5, rtol=1e-5))
 
     def test_border_fewer_candidates_than_topk(self):
         torch.manual_seed(1)
@@ -311,7 +381,7 @@ class TestCHM(unittest.TestCase):
         # every CHM has its own Q/K/V projections and router temperature / out_proj
         for chm in model.chms:
             self.assertIsNotNone(chm.state_align)
-            self.assertEqual(chm.state_align.q_proj.weight.shape[0], 32)
+            self.assertEqual(chm.state_align.q_proj.weight.shape[0], 16)
             self.assertIsNotNone(chm.router)
             self.assertEqual(chm.router.temperature.numel(), model.chm_heads)
 
@@ -343,7 +413,7 @@ class TestStreamingBehaviour(unittest.TestCase):
                 self.assertEqual(len(item.features), model.num_cascades)
                 for feat in item.features:
                     self.assertFalse(feat.requires_grad)
-                    self.assertEqual(feat.shape, (1, 32, 32, 16))
+                    self.assertEqual(feat.shape, (1, 16, 32, 16))
         # invalid frames never enter the FIFO
         before_items = [it.frame_id for it in state.items]
         _, state2 = model.step(y[:, 0], mask[:, 0], sens[:, 0], state=state, frame_id=5, valid=False, sequence_id=0)
