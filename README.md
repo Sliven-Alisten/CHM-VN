@@ -72,8 +72,8 @@ x_t^{k+1}（当前 Cascade 复数输出）
 | $m_t^k=\lvert x_t^k\rvert$ | 当前复数估计的幅度图，作为 U-Net 的单通道输入 |
 | $F_t^k$ | 当前帧在第 `k` 个 Cascade 的 Bottleneck 特征，经过 CHM 前提取 |
 | $H_t^k$ | 历史 FIFO 队列中各已完成帧在第 `k` 个 Cascade 的 Bottleneck 特征集合 |
-| $\operatorname{CHM}_k$ | 第 `k` 个 Cascade 独立的 CHM 模块，参数不与其他 Cascade 共享 |
-| $\widetilde F_t^k$ | 当前 Bottleneck 特征经 $\operatorname{CHM}_k$ 融合历史信息后的特征 |
+| $\mathrm{CHM}_k$ | 第 `k` 个 Cascade 独立的 CHM 模块，参数不与其他 Cascade 共享 |
+| $\widetilde F_t^k$ | 当前 Bottleneck 特征经 $\mathrm{CHM}_k$ 融合历史信息后的特征 |
 | $\Delta m_t^k$ | U-Net 解码器预测的单通道幅度修正量 |
 | $z_t^k$ | 将幅度修正结果与当前相位结合后得到的复数参考图像 |
 | $A_t$ | 当前帧的多线圈 SENSE 欠采样傅里叶测量算子 |
@@ -100,13 +100,13 @@ $$
 历史信息只在当前 Cascade 的 Bottleneck 处通过独立的 `CHM_k` 引入：
 
 $$
-\widetilde F_t^k=\operatorname{CHM}_k(F_t^k,H_t^k).
+\widetilde F_t^k=\mathrm{CHM}_k(F_t^k,H_t^k).
 $$
 
 其中 $H_t^k$ 来自 FIFO 队列中已完成帧的第 `k` 级 Bottleneck 特征。`CHM_k` 在整个序列的时间维度上复用同一组参数，但不同 Cascade 之间不共享参数，即 $\theta_{\mathrm{CHM}_i}\neq\theta_{\mathrm{CHM}_j}$（当 $i\neq j$）。U-Net 的其他编码层和解码层不读取历史队列。解码器接收融合后的 Bottleneck 特征及当前帧的 skip features，输出单通道幅度修正量：
 
 $$
-\Delta m_t^k=D_k(\widetilde F_t^k,\operatorname{Skip}_t^k),
+\Delta m_t^k=D_k(\widetilde F_t^k,\mathrm{Skip}_t^k),
 \qquad \Delta m_t^k\in\mathbb{R}^{B\times1\times H\times W}.
 $$
 
@@ -165,7 +165,7 @@ $$
 每个 Cascade 使用独立的可学习参数 $\rho_k$，并通过 Softplus 保证权重为正：
 
 $$
-\lambda_k=\operatorname{softplus}(\rho_k)+\varepsilon.
+\lambda_k=\mathrm{softplus}(\rho_k)+\varepsilon.
 $$
 
 $\lambda_k$ 较大时，第二项权重更高，CG 解会更接近历史增强结果 $z_t^k$；$\lambda_k$ 较小时，测量一致性项的相对影响更强。两项的实际平衡还与 k-space 数据尺度、FFT 归一化方式和灵敏度图归一化有关，因此必须先统一数据尺度，再确定 $\lambda_k$ 的初始化值。
@@ -271,9 +271,9 @@ $$
 使用独立的 `1×1` 卷积将当前 Bottleneck 特征和历史 Bottleneck 特征映射到 Query、Key、Value 特征空间。之后将特征图划分为不重叠的 `p×p` patch。`patch_size=p` 与 `search_window=5` 是两个不同参数：前者决定每个 patch 的空间尺寸，后者决定在历史 patch 网格中检索的局部候选范围。
 
 $$
-Q_t^k=\operatorname{Patch}(W_Q^k*F_t^k),\quad
-K_{t-i}^k=\operatorname{Patch}(W_K^k*F_{t-i}^k),\quad
-V_{t-i}^k=\operatorname{Patch}(W_V^k*F_{t-i}^k).
+Q_t^k=\mathrm{Patch}(W_Q^k*F_t^k),\quad
+K_{t-i}^k=\mathrm{Patch}(W_K^k*F_{t-i}^k),\quad
+V_{t-i}^k=\mathrm{Patch}(W_V^k*F_{t-i}^k).
 $$
 
 **（2）State Align Block：对应位置周围的局部 `5×5` 搜索。**
@@ -294,7 +294,7 @@ $$
 
 $$
 \mathcal T_{t,i,p}^k=
-\operatorname{TopK}_{q\in\mathcal N_{5\times5}(p)}
+\mathrm{TopK}_{q\in\mathcal N_{5\times5}(p)}
 \left(s_{t,i,p,q}^k\right).
 $$
 
@@ -318,7 +318,7 @@ $$
 完成局部对齐后，得到最多 `L` 张历史对齐特征图。使用当前 Bottleneck 特征作为查询依据，对各历史对齐特征进行轻量化路由/注意力融合，得到历史聚合特征：
 
 $$
-G_t^k=\operatorname{Router}_k\left(F_t^k,
+G_t^k=\mathrm{Router}_k\left(F_t^k,
 \widetilde F_{t,1}^k,\ldots,\widetilde F_{t,L}^k\right).
 $$
 
@@ -335,7 +335,7 @@ Router 只作用于 Bottleneck 处的历史特征，不会在 U-Net 解码的其
 每个 Cascade 单独创建一套 CHM 参数：
 
 $$
-\operatorname{CHM}_k=\left\{W_Q^k,W_K^k,W_V^k,W_O^k,\theta_{\mathrm{Router}}^k\right\}.
+\mathrm{CHM}_k=\left\{W_Q^k,W_K^k,W_V^k,W_O^k,\theta_{\mathrm{Router}}^k\right\}.
 $$
 
 不同 Cascade 之间不共享以上参数；同一 Cascade 的 CHM 在不同时间帧之间复用自身参数。历史状态也按 Cascade 索引读取，只将第 `k` 个 Cascade 过去帧的 Bottleneck 特征交给 `CHM_k`。
