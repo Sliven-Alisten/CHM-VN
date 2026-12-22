@@ -738,3 +738,68 @@ CineVN 原论文的 CG 模块采用数据一致性项与当前网络估计的正
 - 与原 CineVN、无 CHM 版本之间的实验对比结果。
 
 README 中应明确区分已经运行通过的测试、仅在合成数据上完成的验证、真实 MRI 数据实验结果和仍未验证的功能。不要将尚未运行的实验写成已取得的结果。
+
+---
+
+## 13. 实现与验证记录（本次交付）
+
+本节只记录实际已实现并运行通过的内容，不改变前文规范。
+
+### 13.1 新增文件
+
+| 路径 | 作用 |
+|---|---|
+| `src/streaming_chm/fft_sense.py` | 中心化正交 FFT、单层/多线圈 SENSE 前向与伴随算子、仅用当前帧已测中心校准线的灵敏度图估计 |
+| `src/streaming_chm/cg.py` | 批量复数 CG（逐样本收敛控制、非正曲率/非有限值报错、保留梯度） |
+| `src/streaming_chm/chm.py` | 轻量化局部 CHM：`5×5` 邻域 State Align + 每历史帧独立 Top-k + patch-token Frame History Router，结构参考 [TURTLE](https://github.com/Ascend-Research/Turtle/blob/main/basicsr/models/archs/turtle_arch.py) 并按本文档改为局部窗口与逐帧 Top-k |
+| `src/streaming_chm/unet.py` | 单通道 historyless U-Net 编码器（Stem 16 / Down1 24 / Down2+Backbone 32）与每 Cascade 独立解码头 |
+| `src/streaming_chm/history.py` | 帧级 FIFO 历史状态、`FrameHistory`（入队 detach、切换序列清空、无效帧不入队） |
+| `src/streaming_chm/model.py` | `StreamingCHM`：每 Cascade 独立 `CHM_k`、可学习 `rho_k`/`lambda_k`、`step` 与 `forward_sequence` |
+| `src/streaming_chm/data.py` | LabMRI HDF5 数据适配、复用 CineVN `GROMaskFunc` 的 GRO 掩码、按 volume 划分、观测数据准备 |
+| `src/streaming_chm/losses.py`、`metrics.py` | 幅度 L1 监督、归一化 k-space 残差监控、L1/PSNR/SSIM/NRMSE 指标 |
+| `configs/streaming_chm.yaml` | 默认配置（字段对应第 8.2 节） |
+| `run_streaming_chm.py` | 统一入口：`check` / `train` / `evaluate`，支持 `--set key=value` 覆盖配置 |
+| `tests/test_streaming_chm.py` | 26 项 `unittest` 测试（无新增测试依赖） |
+
+实现约定补充：
+- GRO 掩码直接调用 CineVN 的 `GROMaskFunc`，`acceleration=8`、`sampling_type=gro`；掩码种子为 `sha256(f"{mask_seed}:{volume_id}:{'fixed'|epoch}")` 前 8 位十六进制对 `2^31-1` 取模。验证/测试使用 `epoch=fixed`，训练按 epoch 变化；该种子及配置写入 `runs/.../config.yaml`、checkpoint 与评估 JSON。
+- 灵敏度图只由当前帧 `mask * kData` 的中心 `calib_lines` 条相位编码线低分辨率重建并平滑、RSS 归一化，不读取全采样参考图或未来帧。
+- 单通道 U-Net 内部通道采用第 4.4 节表格的 `1 → 16 → 24 → 32`；Bottleneck `32×112×64` 可被 `patch_size=8` 整除，不整除时抛出配置错误。
+
+### 13.2 运行命令
+
+```bash
+conda activate cinevn
+python -m unittest tests.test_streaming_chm -v
+python run_streaming_chm.py check --file ../data/<volume>.h5
+python run_streaming_chm.py train --config configs/streaming_chm.yaml
+python run_streaming_chm.py evaluate --checkpoint runs/streaming_chm/checkpoints/best.pt --split test
+python run_streaming_chm.py evaluate --checkpoint runs/streaming_chm/checkpoints/best.pt --files ../data/<volume>.h5
+```
+
+训练/评估常用覆盖示例：`--set model.use_chm=false`（无 CHM 基线）、`--set trainer.epochs=2`、`--set data.acceleration=8`、`--set data.max_frames=5`。`run_streaming_chm.py` 与测试会自动把 `src` 加入 `sys.path`，不改变原 `run_CineVN.py` 与 `configs/cine.yaml` 的行为。
+
+### 13.3 已运行通过的测试（环境：RTX 4060 Laptop GPU / CUDA，PyTorch 2.0.1+cu118，Python 3.10.22）
+
+- `python -m unittest tests.test_streaming_chm -v`：**26 项全部通过**，覆盖数据读取与真实 HDF5 FFT/RSS 一致性、GRO 掩码复用与确定性、volume 级划分、未测位置/未来帧不影响当前测量与灵敏度图、FFT 往返、SENSE 伴随误差 `<1e-5`、CG 解析解一致、混合零残差 batch 与逐样本一致、非正曲率报错、CHM 局部 `5×5` 窗口/边界裁剪/Top-k=5/越界屏蔽/历史为空旁路/参数按 Cascade 不共享、FIFO 每帧只入队一次且 detach/无效帧不入队/切换序列清空、`step` 与 `forward_sequence` 一致、从预处理开始扰动未来帧时当前及更早帧输出不变、CHM 开关行为、连续 3 帧反向传播梯度有限且编码器/各解码头/各 CHM/各 `rho_k` 均有有限非零梯度、真实示例 `[1,15,448,256]` 全序列前向。
+- `run_streaming_chm.py check`：真实数据 `ifft2c` 与 `image_coil` 相对误差 `1.40e-7`，RSS 与 `image_sos` 相对误差 `5.15e-8`；默认模型参数量 `149,410`；首帧输出形状 `[1,448,256]` 且有限；GRO 每帧 32 条相位线（256/8）。
+
+### 13.4 真实示例数据冒烟实验（仅冒烟，不构成性能结论）
+
+设置：训练 1 个 volume 的前 5 帧、2 epoch；在同一验证 volume 的 15 帧上做逐帧流式评估；`acceleration=8`、`calib_lines=16`、默认 3 Cascade / 3 CG 迭代 / `history_length=2`。示例数据的 `15` 为 Z 轴切片索引，仅作为有序代理序列使用，**不等同于真实动态 MRI 时间帧**。日志与 checkpoint 位于 `runs/streaming_chm_smoke/` 与 `runs/streaming_chm_smoke_nochm/`。
+
+| 版本 | 参数量 | 首帧延迟(ms) | 稳态单帧(ms) | 吞吐(fps) | 峰值显存(MB) | mag_l1 | PSNR | SSIM | NRMSE | kspace_residual |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| CHM（history=2） | 149,410 | 227.76 | 38.44 | 19.59 | 433.73 | 471.60 | 17.364 | 0.5501 | 0.7673 | 0.005491 |
+| 无 CHM | 124,342 | 210.57 | 22.94 | 28.21 | 433.63 | 471.60 | 17.365 | 0.5501 | 0.7672 | 0.005491 |
+
+说明：仅 2 epoch × 5 帧的训练远未收敛，两版本指标基本一致，不能据此判断 CHM 的重建收益；本表只验证了训练/评估流程可运行、指标与资源开销可记录。该设备上 CHM 带来约 20% 参数量增加与约 67% 稳态单帧延迟增加，可作为后续消融的基线记录。
+
+### 13.5 仍未验证的内容
+
+- 全量 155 个示例 volume 的完整训练与收敛后精度对比；
+- 真实具有时间维度的动态/电影 MRI 数据上的时间保真度与收益；
+- 原始 CineVN 预训练模型在同一数据上的重跑（其输入需要 OCMR 风格 ISMRMRD/预处理产物，本次未改原流程，故未运行该对比）；
+- 多 Cascade/CG 次数/共享策略/`history_length`/局部与全局搜索等第 10 节消融实验；
+- 相位修正、复数输出头、真实复数参考标签与 `\perp`-loss；
+- 其他 GPU/CPU 型号与多卡 DDP 行为。

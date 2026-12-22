@@ -1,0 +1,53 @@
+data:
+  # Resolved relative to the repository root (parent of src/, configs/, run_streaming_chm.py).
+  root: ../data
+  # Optional explicit volume-level splits; leave empty to split deterministically by file hash.
+  train_files: []
+  val_files: []
+  test_files: []
+  val_fraction: 0.1
+  test_fraction: 0.1
+  # Limit frames / volumes for smoke runs; null means full.
+  max_frames: null
+  max_train_volumes: null
+  max_val_volumes: null
+  # GRO sampling (reuses CineVN's GROMaskFunc)
+  acceleration: 8
+  mask_seed: 42
+  # Coil sensitivity estimation from the current frame's measured central lines only
+  calib_lines: 16
+  sens_smooth_sigma: 2.0
+  sens_eps: 1.0e-6
+
+model:
+  num_cascades: 3
+  cg_iterations: 3
+  history_length: 2
+  use_chm: true
+  input_channels: 1
+  output_channels: 1
+  patch_size: 8
+  search_window: 5
+  topk: 5
+  chm_position: bottleneck
+  share_chm_across_cascades: false
+  lambda_init: 0.1
+  fft_norm: ortho
+  sampling_type: gro
+  chm_heads: 4
+  share_encoder: true
+  use_state_align: true
+  use_fhr: true
+  lambda_eps: 0.0001
+  phase_eps: 1.0e-8
+
+trainer:
+  epochs: 5
+  lr: 0.001
+  weight_decay: 0.0
+  grad_clip: 1.0
+  normalize_for_loss: true
+  seed: 42
+  device: cuda
+  output_dir: runs/streaming_chm
+  log_every: 1

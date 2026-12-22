@@ -3,6 +3,7 @@ __pycache__/
 .vscode/
 .idea/
 evaluations/
+runs/
 logs/
 dataset_cache.pkl
 cinevn_dirs.yaml
