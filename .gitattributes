@@ -1,0 +1,2 @@
+*.sh text eol=lf
+*.ckpt filter=lfs diff=lfs merge=lfs -text

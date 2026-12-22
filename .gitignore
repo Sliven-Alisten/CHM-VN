@@ -1,0 +1,11 @@
+__pycache__/
+.venv/
+.vscode/
+.idea/
+evaluations/
+logs/
+dataset_cache.pkl
+cinevn_dirs.yaml
+optuna.db
+.ipynb_checkpoints/
+*.egg-info/
