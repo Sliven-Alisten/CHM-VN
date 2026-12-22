@@ -66,22 +66,22 @@ x_t^{k+1}（当前 Cascade 复数输出）
 
 | 符号 | 含义 |
 |---|---|
-| `t` | 序列中的当前帧索引，按时间/序列顺序递增 |
-| `k` | Cascade 阶段索引，`k = 0, ..., K-1` |
-| `x_t^k` | 第 `k` 个 Cascade 开始时当前帧的复数图像估计 |
-| `m_t^k=|x_t^k|` | 当前复数估计的幅度图，作为 U-Net 的单通道输入 |
-| `F_t^k` | 当前帧在第 `k` 个 Cascade 的 Bottleneck 特征，经过 CHM 前提取 |
-| `H_t^k` | 历史 FIFO 队列中各已完成帧在第 `k` 个 Cascade 的 Bottleneck 特征集合 |
-| `\operatorname{CHM}_k` | 第 `k` 个 Cascade 独立的 CHM 模块，参数不与其他 Cascade 共享 |
-| `\widetilde F_t^k` | 当前 Bottleneck 特征经 `\operatorname{CHM}_k` 融合历史信息后的特征 |
-| `\Delta m_t^k` | U-Net 解码器预测的单通道幅度修正量 |
-| `z_t^k` | 将幅度修正结果与当前相位结合后得到的复数参考图像 |
-| `A_t` | 当前帧的多线圈 SENSE 欠采样傅里叶测量算子 |
-| `y_t` | 当前帧实际观测到的多线圈欠采样 k-space 数据 |
-| `\lambda_k` | 第 `k` 个 Cascade 的数据一致性权重，要求严格大于 0 |
-| `u` | 数据一致性子问题中的临时复数优化变量 |
+| $t$ | 序列中的当前帧索引，按时间/序列顺序递增 |
+| $k$ | Cascade 阶段索引，`k = 0, ..., K-1` |
+| $x_t^k$ | 第 `k` 个 Cascade 开始时当前帧的复数图像估计 |
+| $m_t^k=\lvert x_t^k\rvert$ | 当前复数估计的幅度图，作为 U-Net 的单通道输入 |
+| $F_t^k$ | 当前帧在第 `k` 个 Cascade 的 Bottleneck 特征，经过 CHM 前提取 |
+| $H_t^k$ | 历史 FIFO 队列中各已完成帧在第 `k` 个 Cascade 的 Bottleneck 特征集合 |
+| $\operatorname{CHM}_k$ | 第 `k` 个 Cascade 独立的 CHM 模块，参数不与其他 Cascade 共享 |
+| $\widetilde F_t^k$ | 当前 Bottleneck 特征经 $\operatorname{CHM}_k$ 融合历史信息后的特征 |
+| $\Delta m_t^k$ | U-Net 解码器预测的单通道幅度修正量 |
+| $z_t^k$ | 将幅度修正结果与当前相位结合后得到的复数参考图像 |
+| $A_t$ | 当前帧的多线圈 SENSE 欠采样傅里叶测量算子 |
+| $y_t$ | 当前帧实际观测到的多线圈欠采样 k-space 数据 |
+| $\lambda_k$ | 第 `k` 个 Cascade 的数据一致性权重，要求严格大于 0 |
+| $u$ | 数据一致性子问题中的临时复数优化变量 |
 
-这里的 `H_t^k` 只包含过去 `L` 帧在第 `k` 个 Cascade Bottleneck 处的特征，不包含当前帧或未来帧特征。算子中的 `A_t^H` 表示线性算子的 Hermitian adjoint（共轭转置）。U-Net 的图像输入和输出通道均固定为 1；卷积网络内部的 Bottleneck 特征仍具有多个通道，CHM 在这些中间特征上工作。
+这里的 $H_t^k$ 只包含过去 `L` 帧在第 `k` 个 Cascade Bottleneck 处的特征，不包含当前帧或未来帧特征。算子中的 $A_t^H$ 表示线性算子的 Hermitian adjoint（共轭转置）。U-Net 的图像输入和输出通道均固定为 1；卷积网络内部的 Bottleneck 特征仍具有多个通道，CHM 在这些中间特征上工作。
 
 ### 2.2 第一步：单通道历史条件重建
 
@@ -91,7 +91,7 @@ $$
 m_t^k=|x_t^k|, \qquad m_t^k\in\mathbb{R}^{B\times1\times H\times W}.
 $$
 
-U-Net 编码器只接收当前帧的 `m_t^k`，不接收历史帧，也不接收未来帧。编码器在 Bottleneck 处生成当前特征：
+U-Net 编码器只接收当前帧的 $m_t^k$，不接收历史帧，也不接收未来帧。编码器在 Bottleneck 处生成当前特征：
 
 $$
 F_t^k=E_k(m_t^k).
@@ -103,7 +103,7 @@ $$
 \widetilde F_t^k=\operatorname{CHM}_k(F_t^k,H_t^k).
 $$
 
-其中 `H_t^k` 来自 FIFO 队列中已完成帧的第 `k` 级 Bottleneck 特征。`CHM_k` 在整个序列的时间维度上复用同一组参数，但不同 Cascade 之间不共享参数，即 `\theta_{\mathrm{CHM}_i}\neq\theta_{\mathrm{CHM}_j}`（当 `i\neq j`）。U-Net 的其他编码层和解码层不读取历史队列。解码器接收融合后的 Bottleneck 特征及当前帧的 skip features，输出单通道幅度修正量：
+其中 $H_t^k$ 来自 FIFO 队列中已完成帧的第 `k` 级 Bottleneck 特征。`CHM_k` 在整个序列的时间维度上复用同一组参数，但不同 Cascade 之间不共享参数，即 $\theta_{\mathrm{CHM}_i}\neq\theta_{\mathrm{CHM}_j}$（当 $i\neq j$）。U-Net 的其他编码层和解码层不读取历史队列。解码器接收融合后的 Bottleneck 特征及当前帧的 skip features，输出单通道幅度修正量：
 
 $$
 \Delta m_t^k=D_k(\widetilde F_t^k,\operatorname{Skip}_t^k),
@@ -124,7 +124,7 @@ $$
 
 这里的相位保持操作是本项目为兼顾单通道视频网络与复数 MRI 物理模型而采用的适配方式，不是 TURTLE 原论文 CHM 的组成部分。它使网络负责利用历史帧改善幅度结构，而 CG 继续在复数域中根据实际多线圈测量更新图像。若后续实验需要网络同时学习相位修正，应另行设计复数/双通道输出版本，不能与当前单通道模型混为一谈。
 
-当前帧没有有效历史（例如每个序列的第一帧）或关闭 CHM 时，`CHM_k` 退化为恒等映射，令 `\widetilde F_t^k=F_t^k`，模型仍可根据当前帧特征预测幅度修正量。
+当前帧没有有效历史（例如每个序列的第一帧）或关闭 CHM 时，`CHM_k` 退化为恒等映射，令 $\widetilde F_t^k=F_t^k$，模型仍可根据当前帧特征预测幅度修正量。
 
 ### 2.3 第二步：物理数据一致性
 
@@ -139,9 +139,9 @@ $$
 }\tag{1}
 $$
 
-式（1）包含两个目标。第一项衡量候选图像经过 MRI 前向测量模型后，与真实欠采样 k-space 数据之间的差异，约束重建结果符合当前帧的物理测量。第二项衡量候选图像与历史增强结果 `z_t^k` 之间的差异，避免数据一致性更新完全丢弃 U-Net 和 CHM 提供的结构信息。`λ_k` 用于调节两项约束之间的相对强度。
+式（1）包含两个目标。第一项衡量候选图像经过 MRI 前向测量模型后，与真实欠采样 k-space 数据之间的差异，约束重建结果符合当前帧的物理测量。第二项衡量候选图像与历史增强结果 $z_t^k$ 之间的差异，避免数据一致性更新完全丢弃 U-Net 和 CHM 提供的结构信息。$\lambda_k$ 用于调节两项约束之间的相对强度。
 
-这里使用 `u` 作为待优化变量，是为了与网络输入 `x_t^k` 和网络预测结果 `z_t^k` 区分开。优化完成后，最优解（实际实现中为有限步 CG 的近似解）才被定义为下一阶段的输入 `x_t^{k+1}`。
+这里使用 `u` 作为待优化变量，是为了与网络输入 $x_t^k$ 和网络预测结果 $z_t^k$ 区分开。优化完成后，最优解（实际实现中为有限步 CG 的近似解）才被定义为下一阶段的输入 $x_t^{k+1}$。
 
 对式（1）求导并令梯度为零，可得对应的正规方程：
 
@@ -152,25 +152,25 @@ $$
 }\tag{2}
 $$
 
-由于 `λ_k > 0`，在常规 SENSE 测量算子下，左侧系统矩阵为 Hermitian 正定算子，可以使用复数共轭梯度法（Complex-valued CG）求解。得到近似解后，令：
+由于 $\lambda_k > 0$，在常规 SENSE 测量算子下，左侧系统矩阵为 Hermitian 正定算子，可以使用复数共轭梯度法（Complex-valued CG）求解。得到近似解后，令：
 
 $$
  x_t^{k+1}=u_{\mathrm{CG}}.
 $$
 
-下一 Cascade 将 `x_t^{k+1}` 作为新的输入，再次执行历史信息增强和数据一致性求解。需要注意，式（1）是**网络内部每个 Cascade 的数据一致性优化目标**，不是训练过程中直接对网络参数求导的完整监督损失。训练损失将在第 7 节单独定义。
+下一 Cascade 将 $x_t^{k+1}$ 作为新的输入，再次执行历史信息增强和数据一致性求解。需要注意，式（1）是**网络内部每个 Cascade 的数据一致性优化目标**，不是训练过程中直接对网络参数求导的完整监督损失。训练损失将在第 7 节单独定义。
 
 ### 2.4 数据一致性权重的作用
 
-每个 Cascade 使用独立的可学习参数 `ρ_k`，并通过 Softplus 保证权重为正：
+每个 Cascade 使用独立的可学习参数 $\rho_k$，并通过 Softplus 保证权重为正：
 
 $$
 \lambda_k=\operatorname{softplus}(\rho_k)+\varepsilon.
 $$
 
-`λ_k` 较大时，第二项权重更高，CG 解会更接近历史增强结果 `z_t^k`；`λ_k` 较小时，测量一致性项的相对影响更强。两项的实际平衡还与 k-space 数据尺度、FFT 归一化方式和灵敏度图归一化有关，因此必须先统一数据尺度，再确定 `λ_k` 的初始化值。
+$\lambda_k$ 较大时，第二项权重更高，CG 解会更接近历史增强结果 $z_t^k$；$\lambda_k$ 较小时，测量一致性项的相对影响更强。两项的实际平衡还与 k-space 数据尺度、FFT 归一化方式和灵敏度图归一化有关，因此必须先统一数据尺度，再确定 $\lambda_k$ 的初始化值。
 
-首版可令 `λ_init=0.1`、`ε=1e-4`，并按反 Softplus 方式初始化 `ρ_k`。该值是实验起点，不应被视为适用于所有数据集的固定最优参数。
+首版可令 $\lambda_{\mathrm{init}}=0.1$、`ε=1e-4`，并按反 Softplus 方式初始化 $\rho_k$。该值是实验起点，不应被视为适用于所有数据集的固定最优参数。
 
 ---
 
@@ -178,13 +178,13 @@ $$
 
 ### 3.1 多线圈 SENSE 测量算子
 
-对于当前帧，设复数图像为 `x_t`，第 `c` 个接收线圈的灵敏度图为 `S_{t,c}`，二维中心化正交傅里叶变换为 `F`，欠采样掩膜为 `M_t`。定义：
+对于当前帧，设复数图像为 $x_t$，第 `c` 个接收线圈的灵敏度图为 $S_{t,c}$，二维中心化正交傅里叶变换为 `F`，欠采样掩膜为 $M_t$。定义：
 
 $$
  A_t(x_t)=M_t\odot\mathcal F(S_t\odot x_t),
 $$
 
-其中线圈维度上分别执行灵敏度调制和傅里叶变换，`M_t` 在各线圈间共享。对应的伴随算子为：
+其中线圈维度上分别执行灵敏度调制和傅里叶变换，$M_t$ 在各线圈间共享。对应的伴随算子为：
 
 $$
  A_t^H(y_t)=\sum_{c=1}^{C}\overline{S_{t,c}}\odot
@@ -197,24 +197,24 @@ $$
  v\longmapsto A_t^H(A_t(v))+\lambda_k v.
 $$
 
-实现时不显式构造矩阵 `A_t^H A_t`，而是通过 FFT、灵敏度图乘法和伴随算子完成矩阵向量乘法。FFT/IFFT 仅作用于单帧图像平面内的 `H、W` 两个维度，不沿时间/序列轴执行 FFT。
+实现时不显式构造矩阵 $A_t^H A_t$，而是通过 FFT、灵敏度图乘法和伴随算子完成矩阵向量乘法。FFT/IFFT 仅作用于单帧图像平面内的 `H、W` 两个维度，不沿时间/序列轴执行 FFT。
 
 ### 3.2 CG 求解流程
 
-对每个 Cascade，先计算一次 `A_t^H y_t`，再求解：
+对每个 Cascade，先计算一次 $A_t^H y_t$，再求解：
 
 $$
  (A_t^H A_t+\lambda_k I)u
  =A_t^H y_t+\lambda_k z_t^k.
 $$
 
-推荐将 `z_t^k` 作为 CG 初始值：
+推荐将 $z_t^k$ 作为 CG 初始值：
 
 $$
  u^{(0)}=z_t^k.
 $$
 
-在有限迭代次数下，这种初始化更符合该子问题的参考点定义。CG 输出的近似解作为 `x_t^{k+1}`。首版默认每个 Cascade 执行 `J=3` 次 CG 迭代。除第 7.3 节定义的最终输出 k-space 残差监控外，还可以记录 CG 迭代内部的线性系统相对残差；二者应区分命名。
+在有限迭代次数下，这种初始化更符合该子问题的参考点定义。CG 输出的近似解作为 $x_t^{k+1}$。首版默认每个 Cascade 执行 `J=3` 次 CG 迭代。除第 7.3 节定义的最终输出 k-space 残差监控外，还可以记录 CG 迭代内部的线性系统相对残差；二者应区分命名。
 
 复数 CG 需要注意以下实现细节：
 
@@ -236,7 +236,7 @@ $$
 
 - **单通道 U-Net 编码器**：输入当前帧的单通道幅度图 `[B,1,H,W]`，只提取当前帧的空间特征，不访问历史队列。
 - **Bottleneck CHM**：每个 Cascade 在 Bottleneck 处调用一次独立 CHM。当前 patch 只与每个历史帧相同网格位置周围 `5×5` 邻域内的候选 patch 计算相似度，选择 Top-k 匹配特征融合。不同 Cascade 的 CHM 参数不共享。
-- **单通道幅度修正头**：解码器只接收当前 Cascade 经 CHM 增强的 Bottleneck 特征和当前帧 skip features，输出 1 通道幅度修正量 `\Delta m_t^k`。解码器其他位置不再融合历史特征。
+- **单通道幅度修正头**：解码器只接收当前 Cascade 经 CHM 增强的 Bottleneck 特征和当前帧 skip features，输出 1 通道幅度修正量 $\Delta m_t^k$。解码器其他位置不再融合历史特征。
 - **CG 数据一致性模块**：在复数域求解 SENSE 正规方程，保证更新结果符合当前帧实际采集的 k-space 测量。
 
 为兼顾轻量化和级联阶段表达能力，U-Net 的具体共享策略沿用工程配置：编码器可以在 Cascade 之间共享，解码更新头可以按阶段独立；但无论采用何种 U-Net 参数共享方式，`CHM_k` 必须按 Cascade 分别实例化，不能共享参数。每个 Cascade 读取 FIFO 中自己阶段对应的历史 Bottleneck 特征，避免将不同 Cascade 的特征混合到同一个匹配空间。
@@ -254,13 +254,13 @@ U-Net 的每帧图像输入通道数固定为 1。这里的“单通道”指输
 | Down2 | 步幅 2 下采样，`4→16` | `16×112×64` |
 | Backbone | 两个双卷积残差块 | `16×112×64` |
 
-卷积核默认 `3×3`、padding 为 1，激活函数使用 SiLU。可优先采用 GroupNorm，避免小 batch 训练时 BatchNorm 统计量不稳定。编码器在每个时刻只接收 `m_t^k`，不将前后帧沿 channel 维拼接。各级编码特征和 skip feature 传给当前 Cascade 的解码器。
+卷积核默认 `3×3`、padding 为 1，激活函数使用 SiLU。可优先采用 GroupNorm，避免小 batch 训练时 BatchNorm 统计量不稳定。编码器在每个时刻只接收 $m_t^k$，不将前后帧沿 channel 维拼接。各级编码特征和 skip feature 传给当前 Cascade 的解码器。
 
 ### 4.3 CHM：Bottleneck 局部历史对齐与融合
 
 本项目参考 [Learning Truncated Causal History Model for Video Restoration（NeurIPS 2024）](https://papers.nips.cc/paper_files/paper/2024/file/309fd617a4168d592e543690fbd094db-Paper-Conference.pdf) 中的 CHM 思路，并结合 CineVN 的级联重建框架进行轻量化修改。CHM 仅在每个 Cascade 的 Bottleneck 位置执行一次，不再放置在 U-Net 的其他解码尺度。其核心由局部 State Align 和历史特征融合/路由组成；本项目不采用论文中对整幅历史特征图进行全局检索的方式，而是限制候选区域为对应位置周围的 `5×5` patch 邻域。
 
-设第 `k` 个 Cascade 当前帧的 Bottleneck 特征为 `F_t^k`，历史 FIFO 中同一 Cascade 的特征为：
+设第 `k` 个 Cascade 当前帧的 Bottleneck 特征为 $F_t^k$，历史 FIFO 中同一 Cascade 的特征为：
 
 $$
 H_t^k=\left\{F_{t-L}^k,F_{t-L+1}^k,\ldots,F_{t-1}^k\right\}.
@@ -311,7 +311,7 @@ $$
 \alpha_{t,i,p,q}^k V_{t-i,q}^k.
 $$
 
-每个历史帧独立完成局部匹配和 Top-k 融合，再将对齐后的 patch 按当前 Query patch 的位置还原为特征图 `\widetilde F_{t,i}^k`。这里的对齐是局部隐式匹配：允许匹配位置在当前 patch 周围移动，但搜索范围固定在 `5×5` 邻域内。
+每个历史帧独立完成局部匹配和 Top-k 融合，再将对齐后的 patch 按当前 Query patch 的位置还原为特征图 $\widetilde F_{t,i}^k$。这里的对齐是局部隐式匹配：允许匹配位置在当前 patch 周围移动，但搜索范围固定在 `5×5` 邻域内。
 
 **（3）Frame History Router：历史信息融合。**
 
@@ -328,7 +328,7 @@ $$
 \widetilde F_t^k=F_t^k+W_O^k*G_t^k.
 $$
 
-Router 只作用于 Bottleneck 处的历史特征，不会在 U-Net 解码的其他尺度再次执行。历史队列为空时，直接令 `\widetilde F_t^k=F_t^k`；对于无效历史帧和越界 patch，必须在 Softmax 前屏蔽，不能让无效候选参与 Top-k 或归一化。
+Router 只作用于 Bottleneck 处的历史特征，不会在 U-Net 解码的其他尺度再次执行。历史队列为空时，直接令 $\widetilde F_t^k=F_t^k$；对于无效历史帧和越界 patch，必须在 Softmax 前屏蔽，不能让无效候选参与 Top-k 或归一化。
 
 **（4）Cascade 参数独立。**
 
@@ -360,15 +360,14 @@ U-Net 的输入和输出通道数都为 1。以输入 `448×256` 为例，内部
 | 层级 | 操作 | 输出尺寸 |
 |---|---|---|
 | Input | 当前帧幅度图 | `1×448×256` |
-| Stem | `Conv 3×3, 1→16`，SiLU，保存 `skip1` | `16×448×256` |
-| Down1 | 步幅 2 下采样，`16→24`，保存 `skip2` | `24×224×128` |
-| Down2 + Backbone | 步幅 2 下采样，`24→32`，再接两个双卷积残差块 | `32×112×64` |
-| Bottleneck CHM | 当前 Bottleneck 与对应 Cascade 的历史特征做局部对齐与融合 | `32×112×64` |
-| Up1 | 上采样，`32→24`，拼接 `skip2`，卷积融合 | `24×224×128` |
-| Up2 | 上采样，`24→16`，拼接 `skip1`，卷积融合 | `16×448×256` |
-| Head | `1×1 Conv, 16→1`，线性输出幅度修正量 | `1×448×256` |
+| Down1 | Conv3x3 步幅 2 下采样，`1→4`，GroupNorm + SiLU，保存 `skip_half` | `4×224×128` |
+| Down2 + Backbone | Conv3x3 步幅 2 下采样，`4→16`，再接两个双卷积残差块 | `16×112×64` |
+| Bottleneck CHM | 当前 Bottleneck 与对应 Cascade 的历史特征做局部对齐与融合 | `16×112×64` |
+| Up1 | 上采样到 `H/2`，卷积 `16→4`，拼接 `skip_half`（4 通道），卷积融合 | `4×224×128` |
+| Up2 | 上采样到 `H`，拼接输入幅度图（1 通道），卷积融合 | `4×448×256` |
+| Head | `1×1 Conv, 4→1`，线性输出幅度修正量 | `1×448×256` |
 
-卷积默认 `3×3`、padding 为 1，激活函数使用 SiLU。上采样时使用对应 skip feature 的实际尺寸进行对齐，`align_corners=False`。输出头得到单通道 `\Delta m_t^k`，它是幅度修正量，不是双通道实部/虚部输出。随后按照第 2.2 节的相位保持方式生成复数 `z_t^k`，再送入 CG。
+卷积默认 `3×3`、padding 为 1，激活函数使用 SiLU。上采样时使用对应 skip feature 的实际尺寸进行对齐，`align_corners=False`。输出头得到单通道 $\Delta m_t^k$，它是幅度修正量，不是双通道实部/虚部输出。随后按照第 2.2 节的相位保持方式生成复数 $z_t^k$，再送入 CG。
 
 为降低计算量，当前设计不在 Up1、Up2 或其他解码层插入 CHM，也不维护多尺度历史队列。若编码器在 Cascade 之间共享，其输出通道和空间尺寸必须保持一致；但 `CHM_k` 仍按 Cascade 独立实例化。
 
@@ -465,8 +464,8 @@ $$
 ### 5.2 状态更新规则
 
 1. 当前帧进入模型时，先读取 FIFO 的快照。当前帧所有 Cascade 都只能读取该快照中的历史帧，处理过程中不更新队列。
-2. 第 `k` 个 Cascade 在 CHM 之前产生当前帧 Bottleneck 特征 `F_t^k`，暂存到当前帧临时列表。该特征与该 Cascade 的历史特征具有相同的阶段语义和张量尺寸。
-3. 当前帧完成全部 `K` 个 Cascade 并得到最终复数输出后，将 `{F_t^0,...,F_t^{K-1}}` 打包为一个帧记录，整体写入 FIFO。
+2. 第 `k` 个 Cascade 在 CHM 之前产生当前帧 Bottleneck 特征 $F_t^k$，暂存到当前帧临时列表。该特征与该 Cascade 的历史特征具有相同的阶段语义和张量尺寸。
+3. 当前帧完成全部 `K` 个 Cascade 并得到最终复数输出后，将 $\{F_t^0,\ldots,F_t^{K-1}\}$ 打包为一个帧记录，整体写入 FIFO。
 4. FIFO 容量固定为 `L`。入队后若长度超过 `L`，弹出最旧帧。即每输出一帧，队列更新一次，而不是每个 Cascade 更新一次。
 5. 入队特征执行 `detach`，截断跨帧反向传播；当前帧内部所有 Cascade、CHM 和 CG 仍保留梯度。
 6. 切换患者、视频或 volume 时清空 FIFO，不能将前一个序列的状态带入下一个序列。
@@ -483,7 +482,7 @@ step(y_t, mask_t, sens_t, state, frame_id, valid, sequence_id)
     -> (x_t, new_state)
 ```
 
-其中 `x_t` 为复数重建图像 `[B,H,W]`。`state` 是容量为 `L` 的 FIFO；每个元素包含该帧在所有 Cascade 的 Bottleneck 特征。另提供序列接口：
+其中 $x_t$ 为复数重建图像 `[B,H,W]`。`state` 是容量为 `L` 的 FIFO；每个元素包含该帧在所有 Cascade 的 Bottleneck 特征。另提供序列接口：
 
 ```python
 forward_sequence(y, mask, sens, sequence_id, valid_mask=None)
@@ -512,7 +511,7 @@ kspace = kData.permute(0, 1, 4, 2, 3)
 target_mag = abs(image_sos[..., 0])  # [B, Z, H, W]
 ```
 
-文件本身已经带有 batch 维。如果 Dataset 是按 volume 组织数据，应先按首轴索引对应 volume，避免 DataLoader 再添加一层 batch 维。单层测量 `y_t` 和灵敏度图 `sens_t` 的形状为 `[B,C,448,256]`，掩膜为 `[B,1,448,256]`，并在同一切片的线圈间广播。不要使用不指定维度的 `squeeze()`，以免 batch 维或空间维在特定样本下被意外删除。
+文件本身已经带有 batch 维。如果 Dataset 是按 volume 组织数据，应先按首轴索引对应 volume，避免 DataLoader 再添加一层 batch 维。单层测量 $y_t$ 和灵敏度图 `sens_t` 的形状为 `[B,C,448,256]`，掩膜为 `[B,1,448,256]`，并在同一切片的线圈间广播。不要使用不指定维度的 `squeeze()`，以免 batch 维或空间维在特定样本下被意外删除。
 
 ### 6.2 欠采样掩码：沿用 CineVN 的 GRO 模式
 
@@ -524,7 +523,7 @@ $$
 y_t=M_t^{\mathrm{GRO}}\odot kData_t.
 $$
 
-其中 `M_t^{GRO}` 由 CineVN 的 GRO 采样实现生成，并按原项目定义沿序列变化；同一帧的掩码在接收线圈间共享。需要保存实际使用的 mask 或可复现的生成参数，包括加速率、随机种子/offset、中心校准线设置和帧索引映射。训练、验证和测试应遵循相同的 GRO 生成约定，避免不同实验使用了不一致的掩码分布。
+其中 $M_t^{GRO}$ 由 CineVN 的 GRO 采样实现生成，并按原项目定义沿序列变化；同一帧的掩码在接收线圈间共享。需要保存实际使用的 mask 或可复现的生成参数，包括加速率、随机种子/offset、中心校准线设置和帧索引映射。训练、验证和测试应遵循相同的 GRO 生成约定，避免不同实验使用了不一致的掩码分布。
 
 CineVN 原项目的预处理示例包含 `--mask_types gro`，并通过 `--accelerations` 指定目标加速率。接入 `streaming_chm` 时应沿用仓库当前版本的实际接口；如果数据适配层需要调整张量维度，只做维度包装，不改变 GRO 采样规则。掩码广播后形状为 `[B,1,H,W]`，并作用于所有线圈的 k-space。Z/时间序列轴不参与二维 FFT；每一帧仅在平面内两个 k-space 维度执行 FFT。
 
@@ -573,9 +572,9 @@ $$
 \underbrace{\frac{\lambda_k}{2}\|u-z_t^k\|_2^2}_{\text{网络图像先验约束项}}.
 $$
 
-其中 `A_t` 是包含多线圈灵敏度调制、二维傅里叶变换和当前帧 GRO 欠采样掩码的 SENSE 测量算子；`y_t` 是实际采集到的欠采样 k-space；`z_t^k` 是当前 Cascade 的单通道 U-Net/CHM 预测经相位保持后得到的复数参考图像。
+其中 $A_t$ 是包含多线圈灵敏度调制、二维傅里叶变换和当前帧 GRO 欠采样掩码的 SENSE 测量算子；$y_t$ 是实际采集到的欠采样 k-space；$z_t^k$ 是当前 Cascade 的单通道 U-Net/CHM 预测经相位保持后得到的复数参考图像。
 
-第一项约束重建结果必须符合 MRI 采集测量。第二项约束 CG 更新不要偏离网络根据当前帧和历史帧生成的图像先验。严格来说，第二项是由学习型重建网络提供的**图像先验/近端约束**，而不是另一份独立测量数据；MRI 物理模型由 `A_t` 和第一项体现。该目标与 CineVN 中 CG 模块采用的“测量数据拟合 + 接近当前网络估计”的正则化最小二乘形式一致。
+第一项约束重建结果必须符合 MRI 采集测量。第二项约束 CG 更新不要偏离网络根据当前帧和历史帧生成的图像先验。严格来说，第二项是由学习型重建网络提供的**图像先验/近端约束**，而不是另一份独立测量数据；MRI 物理模型由 $A_t$ 和第一项体现。该目标与 CineVN 中 CG 模块采用的“测量数据拟合 + 接近当前网络估计”的正则化最小二乘形式一致。
 
 对式子求导并令梯度为零，得到正规方程：
 
@@ -583,11 +582,11 @@ $$
 (A_t^H A_t+\lambda_k I)u=A_t^Hy_t+\lambda_k z_t^k.
 $$
 
-实际实现中使用有限步复数 CG 近似求解，并将解作为下一 Cascade 的输入。`\lambda_k` 控制测量约束与网络先验之间的平衡，按 Cascade 独立学习并通过 Softplus 保证为正。
+实际实现中使用有限步复数 CG 近似求解，并将解作为下一 Cascade 的输入。$\lambda_k$ 控制测量约束与网络先验之间的平衡，按 Cascade 独立学习并通过 Softplus 保证为正。
 
 ### 7.2 默认监督损失：幅度 L1
 
-当前 U-Net 只输出单通道幅度修正量，因此首版训练继续使用最终复数重建结果的幅度与全采样幅度标签之间的 L1 监督损失。设最终 Cascade 输出为 `x_t^K`，全采样幅度标签为 `m_t^{GT}`，有效帧集合为 `\Omega`：
+当前 U-Net 只输出单通道幅度修正量，因此首版训练继续使用最终复数重建结果的幅度与全采样幅度标签之间的 L1 监督损失。设最终 Cascade 输出为 $x_t^K$，全采样幅度标签为 $m_t^{GT}$，有效帧集合为 $\Omega$：
 
 $$
 \mathcal L_{\mathrm{mag}}=
@@ -602,7 +601,7 @@ $$
 \mathcal L_{\mathrm{train}}=\mathcal L_{\mathrm{mag}}.
 $$
 
-其中 `\Omega` 只包含有效帧，padding 出来的无效帧不参与损失。预测和标签必须采用相同的归一化尺度。标签使用全采样 `image_sos` 的幅度，不将 `image_sos` 或 `image_coil` 输入模型，也不写入历史队列。
+其中 $\Omega$ 只包含有效帧，padding 出来的无效帧不参与损失。预测和标签必须采用相同的归一化尺度。标签使用全采样 `image_sos` 的幅度，不将 `image_sos` 或 `image_coil` 输入模型，也不写入历史队列。
 
 ### 7.3 默认物理一致性监控：归一化 k-space 残差
 
@@ -615,13 +614,13 @@ $$
 {\displaystyle\sum_{t\in\Omega}\left\|y_t\right\|_2^2+\epsilon}.
 $$
 
-这里的 `A_t` 已包含当前帧的 GRO 欠采样掩码，因此残差只在实际采集到的 k-space 位置上计算。日志分别记录 `mag_l1` 与 `kspace_residual`；前者是默认监督损失，后者是默认监控指标。若需要观察每个 Cascade 的收敛情况，也可额外记录 `x_t^k` 对应的残差曲线。
+这里的 $A_t$ 已包含当前帧的 GRO 欠采样掩码，因此残差只在实际采集到的 k-space 位置上计算。日志分别记录 `mag_l1` 与 `kspace_residual`；前者是默认监督损失，后者是默认监控指标。若需要观察每个 Cascade 的收敛情况，也可额外记录 $x_t^k$ 对应的残差曲线。
 
 ### 7.4 与 CineVN 训练损失的关系
 
-CineVN 原论文的 CG 模块采用数据一致性项与当前网络估计的正则化项构成的最小二乘目标；其端到端训练则使用幅度域 SSIM-loss 与复数域 `\perp`-loss，并通过可学习权重进行平衡。两者不是同一层次的目标。本项目沿用 CineVN 的 CG 数据一致性/网络先验思路，同时根据当前单通道幅度输出设计，首版保留幅度 L1 监督。
+CineVN 原论文的 CG 模块采用数据一致性项与当前网络估计的正则化项构成的最小二乘目标；其端到端训练则使用幅度域 SSIM-loss 与复数域 $\perp$-loss，并通过可学习权重进行平衡。两者不是同一层次的目标。本项目沿用 CineVN 的 CG 数据一致性/网络先验思路，同时根据当前单通道幅度输出设计，首版保留幅度 L1 监督。
 
-如果后续获得经过验证的复数全采样参考图像，可以考虑增加 CineVN 使用的复数域 `\perp`-loss，以单独约束相位误差；但当前 `image_sos` 只提供幅度标签，不能仅凭幅度标签计算复数相位损失。是否启用该项，应先确认 `image_coil` 与灵敏度图能够构造可靠的复数参考图像，再通过消融实验验证。不要在没有复数参考标签的情况下把 `\perp`-loss 写成已启用的默认项。
+如果后续获得经过验证的复数全采样参考图像，可以考虑增加 CineVN 使用的复数域 $\perp$-loss，以单独约束相位误差；但当前 `image_sos` 只提供幅度标签，不能仅凭幅度标签计算复数相位损失。是否启用该项，应先确认 `image_coil` 与灵敏度图能够构造可靠的复数参考图像，再通过消融实验验证。不要在没有复数参考标签的情况下把 $\perp$-loss 写成已启用的默认项。
 
 **注意：** `kspace_residual` 默认是监控指标，不与幅度 L1 相加形成第二个训练损失。CG 内部的测量数据一致性与图像先验约束已经通过每个 Cascade 的正规方程进行优化。若后续希望增加显式 k-space 残差反向传播项，需要单独配置其权重，并验证是否会与 CG 数据一致性产生重复约束。
 
@@ -684,13 +683,13 @@ CineVN 原论文的 CG 模块采用数据一致性项与当前网络估计的正
 |---|---|
 | 数据读取 | 示例序列张量形状符合约定，输出重建结果为 `[B,15,448,256]`；U-Net 单帧输入为 `[B,1,448,256]`，无重复 batch 维或意外 squeeze |
 | FFT 与 SENSE | 随机复数输入的伴随内积相对误差小于 `1e-5`；确认 FFT 仅作用于切片平面 |
-| CG 正确性 | 单线圈、单位灵敏度、全采样且正交 FFT 的测试结果与解析解 `(A^H y + λz)/(1+λ)` 一致；混合零残差 batch 无 NaN，且与逐样本求解一致 |
-| 数据一致性流程 | 每个 Cascade 先生成 `z_t^k`，再求解正规方程；CG 初值为 `z_t^k`，解作为 `x_t^{k+1}` |
+| CG 正确性 | 单线圈、单位灵敏度、全采样且正交 FFT 的测试结果与解析解 $(A^H y + \lambda z)/(1+\lambda)$ 一致；混合零残差 batch 无 NaN，且与逐样本求解一致 |
+| 数据一致性流程 | 每个 Cascade 先生成 $z_t^k$，再求解正规方程；CG 初值为 $z_t^k$，解作为 $x_t^{k+1}$ |
 | CHM | 每个 Cascade 仅在 Bottleneck 调用一次；局部候选严格限定为对应网格位置周围 5×5 patch；Top-k 默认取 5；边界候选和无效历史被屏蔽；不同 Cascade 的 CHM 参数不共享；第一帧无历史时正确旁路 |
 | 历史状态 | 当前帧全部 Cascade 完成后，只向 FIFO 写入一次；每个队列项包含各 Cascade 的 Bottleneck 特征；FIFO 长度不超过 `L`；sequence/volume 切换时清空；无效填充帧不写入 |
 | 因果性 | 固定 GRO 掩码和随机种子，在 eval 模式扰动未来帧原始输入并从预处理开始重跑，当前及更早帧的输出保持不变 |
 | 接口一致性 | 逐帧调用 `step` 与 `forward_sequence` 的输出一致；状态重置后不存在跨 volume 污染 |
-| 可训练性 | 至少连续处理 3 帧后执行反向传播，检查单通道编码器、State Align、FHR、各解码头和 `ρ_k` 的梯度有限；历史缓存不保留计算图 |
+| 可训练性 | 至少连续处理 3 帧后执行反向传播，检查单通道编码器、State Align、FHR、各解码头和 $\rho_k$ 的梯度有限；历史缓存不保留计算图 |
 | 重建效果 | 在相同患者划分、掩膜和归一化条件下，比较 CineVN 基线、关闭 CHM 的版本和完整 CHM 版本 |
 | 资源开销 | 记录峰值显存、首层延迟、稳态单层延迟、参数量和吞吐量，并注明 GPU/CPU 型号及测试设置 |
 
@@ -765,9 +764,9 @@ README 中应明确区分已经运行通过的测试、仅在合成数据上完�
 实现约定补充：
 - GRO 掩码使用本地 `src/streaming_chm/gro.py` 中的 `GROMaskFunc`（从原 CineVN 最小化移植，已与原实现逐元素比对一致），`acceleration=8`、`sampling_type=gro`；掩码种子为 `sha256(f"{mask_seed}:{volume_id}:{'fixed'|epoch}")` 前 8 位十六进制对 `2^31-1` 取模。验证/测试使用 `epoch=fixed`，训练按 epoch 变化；该种子及配置写入 `runs/.../config.yaml`、checkpoint 与评估 JSON。
 - 灵敏度图只由当前帧 `mask * kData` 的中心 `calib_lines` 条相位编码线低分辨率重建并平滑、RSS 归一化，不读取全采样参考图或未来帧。
-- 单通道 U-Net 按第 4.2 节编码器定义实现：`Input 1×448×256 → Down1 stride2 1→4（4×224×128）→ Down2 stride2 4→16（16×112×64）→ Backbone 两个双卷积残差块（16×112×64）`，不添加 Stem，Bottleneck 为 16 通道，因此 CHM 的 `dim=16`（4 头，每头 4 通道）。解码器对应为：Up1 上采样 `16→4` 并拼接 Down1 特征（4 通道），Up2 上采样到原尺寸并拼接输入幅度（1 通道），Head 为 `1×1` 卷积 `4→1` 输出单通道幅度修正量。注意 README 第 4.4 节表格中仍保留旧的 `Stem 16→24→32` 描述，与第 4.2 节不一致；当前实现以第 4.2 节为准，4.4 节表格待同步。
+- 单通道 U-Net 按第 4.2 节编码器定义实现：`Input 1×448×256 → Down1 stride2 1→4（4×224×128）→ Down2 stride2 4→16（16×112×64）→ Backbone 两个双卷积残差块（16×112×64）`，不添加 Stem，Bottleneck 为 16 通道，因此 CHM 的 `dim=16`（4 头，每头 4 通道）。解码器对应为：Up1 上采样 `16→4` 并拼接 Down1 特征（4 通道），Up2 上采样到原尺寸并拼接输入幅度（1 通道），Head 为 `1×1` 卷积 `4→1` 输出单通道幅度修正量。第 4.4 节表格已同步为同一结构，不存在 Stem 模块。
 - State Align 的计算局部化：`local_candidate_index` 为每个 Query patch 生成 `search_window^2`（5×5 时 25 个）候选 patch 索引与越界有效标记，前向只对这些候选计算相似度、Top-k 与加权 Value 融合；`return_attn=True` 的完整 `N×N` 权重矩阵仅作测试/诊断用，在正常前向路径中不构造。默认配置下每个历史帧每个头相似度分数由 `112×112=12544` 降为 `112×25=2800`（Router 仍为 patch-token 全局注意力，整体复杂度并非等比例下降）。
-- Top-k 语义明确为：对每个 `(Query patch, attention head, 历史帧)` 独立取 Top-k（默认 `k=5`）。State Align 仅在当前历史帧的局部候选内做加权 Value 融合，并把全部 patch 结果还原（unpatchify）为该历史帧的一张完整对齐特征图；此处不做跨历史帧融合。当 `history_length=L=2` 时，每个 Query patch 在每个注意力头中最多可汇总 `L×k=10` 个局部匹配候选。最终跨帧融合在 Frame History Router 中完成：用当前 Bottleneck 特征生成 Q，用各历史帧对齐特征图生成 K/V 进行路由/注意力融合，再经 `W_O` 残差注入当前特征。边界有效候选少于 `k` 时使用实际有效候选（无效槽位在 Softmax 前被屏蔽，权重严格为 0）。
+- Top-k 语义明确为：对每个 `(Query patch, attention head, 历史帧)` 独立取 Top-k（默认 `k=5`）。State Align 仅在当前历史帧的局部候选内做加权 Value 融合，并把全部 patch 结果还原（unpatchify）为该历史帧的一张完整对齐特征图；此处不做跨历史帧融合。当 `history_length=L=2` 时，每个 Query patch 在每个注意力头中最多可汇总 `L×k=10` 个局部匹配候选。最终跨帧融合在 Frame History Router 中完成：用当前 Bottleneck 特征生成 Q，用各历史帧对齐特征图生成 K/V 进行路由/注意力融合，再经 $W_O$ 残差注入当前特征。边界有效候选少于 `k` 时使用实际有效候选（无效槽位在 Softmax 前被屏蔽，权重严格为 0）。
 
 ### 13.2 运行命令
 
@@ -775,7 +774,7 @@ README 中应明确区分已经运行通过的测试、仅在合成数据上完�
 conda activate cinevn
 python -m unittest tests.test_streaming_chm -v
 python prepare_streaming_chm.py --config configs/streaming_chm.yaml
-python check_streaming_chm.py --file data/<volume>.h5
+python check_streaming_chm.py --file ../data/<volume>.h5
 python train_streaming_chm.py --config configs/streaming_chm.yaml
 python evaluate_streaming_chm.py --checkpoint runs/streaming_chm/checkpoints/best.pt --split test
 python infer_streaming_chm.py --checkpoint runs/streaming_chm/checkpoints/best.pt --split test
@@ -806,7 +805,7 @@ python infer_streaming_chm.py --checkpoint runs/streaming_chm/checkpoints/best.p
 - 原始 CineVN 预训练模型在同一数据上的重跑（其输入需要 OCMR 风格 ISMRMRD/预处理产物，本次未改原流程，故未运行该对比）；
 - 多 Cascade/CG 次数/共享策略/`history_length`/局部与全局搜索等第 10 节消融实验；
 - 所有历史帧合并后统一 Top-k（global Top-k）与当前“每历史帧独立 Top-k”的消融对比（当前默认按 README 4.3 节保持每历史帧独立 Top-k，未实现 global Top-k 开关）；
-- 相位修正、复数输出头、真实复数参考标签与 `\perp`-loss；
+- 相位修正、复数输出头、真实复数参考标签与 $\perp$-loss；
 - 其他 GPU/CPU 型号与多卡 DDP 行为。
 
 ---
@@ -815,7 +814,7 @@ python infer_streaming_chm.py --checkpoint runs/streaming_chm/checkpoints/best.p
 
 ### 14.1 数据集划分（train : val : test = 8 : 1 : 1）
 
-数据位于项目根目录 `data/`，共 155 个 `.h5` volume。划分脚本按文件名的固定随机种子（默认 42）打乱后按 volume 切分，保证每个 volume 只出现在一个集合中：
+数据默认位于项目上级目录 `../data/`（`configs/streaming_chm.yaml` 中 `data.root: ../data`，也可用 `--data-root` 覆盖），共 155 个 `.h5` volume。划分脚本按文件名的固定随机种子（默认 42）打乱后按 volume 切分，保证每个 volume 只出现在一个集合中：
 
 | 划分 | 文件数 | 比例 | 清单文件 |
 |---|---:|---:|---|
@@ -914,7 +913,7 @@ python infer_streaming_chm.py \
 ```
 
 进一步常用选项：
-- 只推理少数 volume：`--max-volumes 1` 或 `--files data/<volume>.h5`；
+- 只推理少数 volume：`--max-volumes 1` 或 `--files ../data/<volume>.h5`；
 - 指定完整帧：若加载的 checkpoint 配置里有 `data.max_frames`，用 `--set data.max_frames=null` 覆盖；
 - 兼容不同模型配置：`--set model.use_chm=false` 仅应与对应无 CHM checkpoint 配置一起使用。
 
@@ -935,7 +934,6 @@ python infer_streaming_chm.py \
 CHM-VN/
 ├─ configs/
 │  └─ streaming_chm.yaml        # 唯一默认配置
-├─ data/                        # 原始 HDF5 数据（11GB，已加入 .gitignore）
 ├─ splits/
 │  ├─ split_manifest.json       # 8:1:1 volume 划分清单（124/15/16，seed=42）
 │  ├─ train.txt / val.txt / test.txt
@@ -970,5 +968,7 @@ CHM-VN/
 ```
 
 原 `run_streaming_chm.py` 已删除并拆分为根目录下 5 个独立功能脚本（`prepare_streaming_chm.py`、`check_streaming_chm.py`、`train_streaming_chm.py`、`evaluate_streaming_chm.py`、`infer_streaming_chm.py`），每个脚本内置自己的参数解析；具体逻辑仍按职责拆分到 `config.py`（配置/模型构建/划分读取）、`prepare.py`（数据处理）、`check.py`（基础检查）、`training.py`（训练）和 `evaluation.py`（评估与推理）。
+
+原始 HDF5 数据默认位于项目上级目录 `../data/`（约 11GB，不纳入仓库；若放回项目内 `data/`，设置 `data.root: data` 即可）。
 
 清理与拆分后已重新运行 `python -m unittest tests.test_streaming_chm -v`，**32 项测试全部通过**；`prepare`、`check`、`train`、`infer` 子命令均已实际冒烟运行通过。当前代码只依赖 `torch`、`torchmetrics`、`numpy`、`h5py`、`PyYAML`。

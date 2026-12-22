@@ -1,6 +1,6 @@
 {
   "format": "streaming_chm_split_v1",
-  "source_dir": "D:\\graduate_design\\CHM-VN\\data",
+  "source_dir": "D:\\graduate_design\\data",
   "seed": 42,
   "ratios": {
     "train": 0.8,

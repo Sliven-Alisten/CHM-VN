@@ -1,6 +1,6 @@
 {
   "manifest": "D:\\graduate_design\\CHM-VN\\splits\\split_manifest.json",
-  "data_root": "D:\\graduate_design\\CHM-VN\\data",
+  "data_root": "D:\\graduate_design\\data",
   "seed": 42,
   "ratios": {
     "train": 0.8,

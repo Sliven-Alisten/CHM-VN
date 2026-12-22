@@ -36,7 +36,9 @@ from streaming_chm.metrics import summarize_metrics
 from streaming_chm.model import StreamingCHM
 
 DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-DATA_FILE = ROOT / 'data' / 'unknown_workId_LabMRI_T1SE_074922_00.h5'
+_DATA_NAME = 'unknown_workId_LabMRI_T1SE_074922_00.h5'
+_DATA_CANDIDATES = [ROOT / 'data' / _DATA_NAME, ROOT.parent / 'data' / _DATA_NAME]
+DATA_FILE = next((p for p in _DATA_CANDIDATES if p.is_file()), _DATA_CANDIDATES[0])
 CONFIG_FILE = ROOT / 'configs' / 'streaming_chm.yaml'
 
 
@@ -96,7 +98,7 @@ class TestDataAndConfig(unittest.TestCase):
         self.assertEqual(m['lambda_init'], 0.1)
         self.assertEqual(m['fft_norm'], 'ortho')
         self.assertEqual(m['sampling_type'], 'gro')
-        self.assertEqual(cfg['data']['root'], 'data')
+        self.assertEqual(cfg['data']['root'], '../data')
         self.assertEqual(cfg['data']['split_seed'], 42)
         self.assertEqual(cfg['data']['split_manifest'], 'splits/split_manifest.json')
 
