@@ -1,0 +1,59 @@
+"""Evaluate the CHM-VN model with streaming per-frame inference and resource logging.
+
+Example:
+    python evaluate_streaming_chm.py --checkpoint runs/streaming_chm/checkpoints/best.pt --split test --device cuda
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+_ROOT = Path(__file__).resolve().parent
+_SRC = _ROOT / 'src'
+if str(_SRC) not in sys.path:
+    sys.path.insert(0, str(_SRC))
+
+from streaming_chm.config import DEFAULT_CONFIG, load_config  # noqa: E402
+from streaming_chm.evaluation import run_evaluate  # noqa: E402
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description='Streaming evaluation and resource measurement')
+    parser.add_argument('--config', type=Path, default=DEFAULT_CONFIG, help='YAML config path')
+    parser.add_argument('--set', dest='overrides', action='append', default=[], metavar='KEY=VALUE',
+                        help='Override any config field, e.g. --set data.max_frames=null')
+    parser.add_argument('--device', type=str, default=None, help='Shortcut for --set trainer.device=...')
+    parser.add_argument('--data-root', type=str, default=None, help='Shortcut for --set data.root=...')
+    parser.add_argument('--checkpoint', type=str, default=None, help='Checkpoint .pt (omit for untrained random model)')
+    parser.add_argument('--files', nargs='*', default=None, help='Explicit evaluation volumes')
+    parser.add_argument('--split', choices=['train', 'val', 'test'], default='test', help='Split when --files is not given')
+    parser.add_argument('--max-volumes', type=int, default=None, help='Limit number of evaluated volumes')
+    parser.add_argument('--save-preds', type=str, default=None, help='Directory to save predicted magnitudes')
+    parser.add_argument('--output', type=str, default=None, help='Write JSON summary to this path')
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    overrides = list(args.overrides or [])
+    if args.device is not None:
+        overrides.append(f'trainer.device={args.device}')
+    if args.data_root is not None:
+        overrides.append(f'data.root={args.data_root}')
+    cfg = load_config(args.config, overrides)
+    return run_evaluate(
+        cfg,
+        checkpoint=args.checkpoint,
+        files=args.files,
+        split=args.split,
+        max_volumes=args.max_volumes,
+        save_preds=args.save_preds,
+        output=args.output,
+        overrides=overrides,
+    )
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

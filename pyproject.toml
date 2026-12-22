@@ -3,11 +3,8 @@ requires = ["setuptools"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "CineVN"
+name = "CHM-VN"
 version = "0.1.0"
-authors = [
-    { name = "Marc Vornehm", email = "marc.vornehm@fau.de" }
-]
-description = "CineVN: Variational network reconstruction for rapid functional cardiac cine MRI"
+description = "CHM-VN: causal history modeling for streaming MRI reconstruction with CG data consistency"
 readme = "README.md"
 requires-python = ">=3.10"

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import random
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -135,6 +137,245 @@ def split_volume_files(
     return splits
 
 
+def mask_seed_for_volume(base_seed: int, volume_id: str, epoch: int | None = None) -> int:
+    """Deterministic GRO mask seed for a volume (validation/test uses epoch=None)."""
+    tag = 'fixed' if epoch is None else str(epoch)
+    digest = hashlib.sha256(f'{base_seed}:{volume_id}:{tag}'.encode('utf-8')).hexdigest()
+    return int(digest[:8], 16) % (2 ** 31 - 1)
+
+
+def split_filenames_exact(
+        files: Sequence[str | Path],
+        train_fraction: float = 0.8,
+        val_fraction: float = 0.1,
+        test_fraction: float = 0.1,
+        seed: int = 42,
+) -> dict[str, list[str]]:
+    """Deterministic volume-level split with exact (rounded) 8:1:1 counts.
+
+    Files are sorted by name, shuffled with `random.Random(seed)`, then assigned
+    to train/val/test without overlap. For 155 volumes with default fractions
+    this yields train=124, val=15, test=16.
+    """
+    names = [Path(f).name for f in files]
+    if len(names) != len(set(names)):
+        raise ValueError('Duplicate file names found while splitting')
+    if len(names) < 3:
+        raise ValueError(f'At least 3 volumes are required for a non-empty train/val/test split, got {len(names)}')
+    total = abs(train_fraction + val_fraction + test_fraction - 1.0)
+    if total > 1e-6:
+        raise ValueError('train_fraction + val_fraction + test_fraction must equal 1.0')
+    if min(train_fraction, val_fraction, test_fraction) < 0:
+        raise ValueError('Split fractions must be non-negative')
+
+    n = len(names)
+    n_train = int(n * train_fraction)
+    n_val = int(n * val_fraction)
+    n_test = n - n_train - n_val
+    if n_val < 1:
+        n_val = 1
+        n_train -= 1
+    if n_test < 1:
+        n_test = 1
+        n_train -= 1
+    if n_train < 1:
+        raise ValueError(f'Cannot form a non-empty split for {n} volumes')
+
+    shuffled = sorted(names)
+    random.Random(seed).shuffle(shuffled)
+    train = shuffled[:n_train]
+    val = shuffled[n_train:n_train + n_val]
+    test = shuffled[n_train + n_val:n_train + n_val + n_test]
+    return {'train': train, 'val': val, 'test': test}
+
+
+def validate_volume_file(path: str | Path) -> dict:
+    """Fast metadata validation of one HDF5 volume (no full-array read)."""
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    with h5py.File(path, 'r') as hf:
+        missing = [key for key in ('kData', 'image_sos') if key not in hf]
+        if missing:
+            raise ValueError(f'{path.name}: missing required datasets {missing}')
+        k_ds = hf['kData']
+        s_ds = hf['image_sos']
+        k_shape = tuple(int(v) for v in k_ds.shape)
+        s_shape = tuple(int(v) for v in s_ds.shape)
+        k_dtype = str(k_ds.dtype)
+        s_dtype = str(s_ds.dtype)
+        coil_shape = tuple(int(v) for v in hf['image_coil'].shape) if 'image_coil' in hf else None
+    if len(k_shape) == 5 and k_shape[0] == 1:
+        t, h, w, c = k_shape[1], k_shape[2], k_shape[3], k_shape[4]
+    elif len(k_shape) == 4:
+        t, h, w, c = k_shape[0], k_shape[1], k_shape[2], k_shape[3]
+    else:
+        raise ValueError(f'{path.name}: unexpected kData shape {k_shape}')
+    if len(s_shape) == 5 and s_shape[0] == 1:
+        st, sh, sw, sc = s_shape[1], s_shape[2], s_shape[3], s_shape[4]
+    elif len(s_shape) == 4:
+        st, sh, sw, sc = s_shape[0], s_shape[1], s_shape[2], s_shape[3]
+    else:
+        raise ValueError(f'{path.name}: unexpected image_sos shape {s_shape}')
+    if (t, h, w) != (st, sh, sw) or sc != 1:
+        raise ValueError(f'{path.name}: kData {k_shape} and image_sos {s_shape} are incompatible')
+    if t < 1 or c < 1 or h < 1 or w < 1:
+        raise ValueError(f'{path.name}: invalid kData shape {k_shape}')
+    if 'complex' not in k_dtype or 'complex' not in s_dtype:
+        raise ValueError(f'{path.name}: expected complex kData/image_sos, got {k_dtype}/{s_dtype}')
+    if coil_shape is not None and coil_shape != k_shape:
+        raise ValueError(f'{path.name}: image_coil shape {coil_shape} != kData shape {k_shape}')
+    return {
+        'file': path.name,
+        'num_frames': t,
+        'num_coils': c,
+        'height': h,
+        'width': w,
+        'kData_shape': k_shape,
+        'image_sos_shape': s_shape,
+        'kData_dtype': k_dtype,
+        'image_sos_dtype': s_dtype,
+    }
+
+
+def prepare_dataset(
+        data_root: str | Path,
+        manifest_path: str | Path,
+        train_fraction: float = 0.8,
+        val_fraction: float = 0.1,
+        test_fraction: float = 0.1,
+        seed: int = 42,
+        force: bool = False,
+        acceleration: int = 8,
+        calib_lines: int | None = 16,
+        smooth_sigma: float = 2.0,
+        sens_eps: float = 1e-6,
+        sample_check: bool = True,
+) -> dict:
+    """Validate volumes, create a deterministic 8:1:1 split manifest and prepare
+    model-ready input checks.
+
+    Outputs in the manifest directory:
+      - split_manifest.json (all names, counts, seed, ratios)
+      - train.txt / val.txt / test.txt (one file name per line)
+      - prepare_report.json (shape summary and per-split model-input check)
+    """
+    data_root = Path(data_root)
+    manifest_path = Path(manifest_path)
+    files = discover_h5_files(data_root)
+    current_names = sorted(p.name for p in files)
+
+    if manifest_path.is_file() and not force:
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        manifest_names = sorted(n for names in manifest['splits'].values() for n in names)
+        if manifest_names != current_names:
+            raise ValueError(
+                f'Existing split manifest {manifest_path} does not match files in {data_root}; '
+                'rerun prepare with --force to regenerate.'
+            )
+        load_split_manifest(manifest_path, data_root)
+        report_path = manifest_path.parent / 'prepare_report.json'
+        report = json.loads(report_path.read_text(encoding='utf-8')) if report_path.is_file() else {
+            'counts': manifest.get('counts', {k: len(v) for k, v in manifest['splits'].items()}),
+            'seed': manifest.get('seed'),
+            'ratios': manifest.get('ratios'),
+        }
+        return {'manifest': manifest, 'report': report, 'reused': True}
+
+    splits = split_filenames_exact(
+        files, train_fraction=train_fraction, val_fraction=val_fraction, test_fraction=test_fraction, seed=seed,
+    )
+    infos = [validate_volume_file(data_root / name) for name in current_names]
+    shape_counts: dict[str, int] = {}
+    for info in infos:
+        key = f"{info['num_frames']}x{info['height']}x{info['width']}x{info['num_coils']}"
+        shape_counts[key] = shape_counts.get(key, 0) + 1
+
+    manifest = {
+        'format': 'streaming_chm_split_v1',
+        'source_dir': str(data_root.resolve()),
+        'seed': int(seed),
+        'ratios': {'train': train_fraction, 'val': val_fraction, 'test': test_fraction},
+        'counts': {split: len(names) for split, names in splits.items()},
+        'splits': splits,
+    }
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding='utf-8')
+    for split, names in splits.items():
+        (manifest_path.parent / f'{split}.txt').write_text('\n'.join(names) + '\n', encoding='utf-8')
+
+    report = {
+        'manifest': str(manifest_path),
+        'data_root': str(data_root),
+        'seed': int(seed),
+        'ratios': manifest['ratios'],
+        'counts': manifest['counts'],
+        'total_volumes': len(files),
+        'shape_summary': shape_counts,
+        'input_check': {},
+    }
+    if sample_check:
+        for split in ('train', 'val', 'test'):
+            first_name = splits[split][0]
+            path = data_root / first_name
+            sample = load_volume(path)
+            t, c, h, w = sample.kspace.shape
+            mask_seed = mask_seed_for_volume(int(seed), sample.volume_id, epoch=None)
+            mask = generate_gro_mask(
+                num_frames=t, height=h, width=w, acceleration=acceleration, seed=mask_seed, device='cpu',
+            )
+            y, sens = prepare_observed_data(
+                sample.kspace, mask, calib_lines=calib_lines, smooth_sigma=smooth_sigma, sens_eps=sens_eps,
+            )
+            report['input_check'][split] = {
+                'file': first_name,
+                'volume_id': sample.volume_id,
+                'kspace_shape': list(sample.kspace.shape),
+                'target_shape': list(sample.target_mag.shape),
+                'mask_shape': list(mask.shape),
+                'mask_seed': mask_seed,
+                'y_shape': list(y.shape),
+                'sens_shape': list(sens.shape),
+                'all_finite': bool(
+                    torch.isfinite(y.real).all() and torch.isfinite(y.imag).all()
+                    and torch.isfinite(sens.real).all() and torch.isfinite(sens.imag).all()
+                    and torch.isfinite(sample.target_mag).all()
+                ),
+            }
+    report_path = manifest_path.parent / 'prepare_report.json'
+    report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding='utf-8')
+    return {'manifest': manifest, 'report': report, 'reused': False}
+
+
+def load_split_manifest(manifest_path: str | Path, data_root: str | Path) -> dict[str, list[Path]]:
+    """Load a split manifest and resolve file paths under `data_root`."""
+    manifest_path = Path(manifest_path)
+    data_root = Path(data_root)
+    manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    splits = manifest.get('splits')
+    if not isinstance(splits, dict) or set(splits) != {'train', 'val', 'test'}:
+        raise ValueError(f'Invalid split manifest {manifest_path}: expected train/val/test keys')
+    resolved: dict[str, list[Path]] = {}
+    seen: set[str] = set()
+    for split in ('train', 'val', 'test'):
+        names = splits[split]
+        if not isinstance(names, list) or len(names) == 0:
+            raise ValueError(f'Split {split} in {manifest_path} is empty')
+        paths: list[Path] = []
+        for name in names:
+            if not isinstance(name, str) or Path(name).name != name:
+                raise ValueError(f'Invalid file entry {name!r} in {manifest_path}')
+            if name in seen:
+                raise ValueError(f'File {name} appears in multiple splits of {manifest_path}')
+            seen.add(name)
+            path = data_root / name
+            if not path.is_file():
+                raise FileNotFoundError(f'{path} listed in {manifest_path} does not exist')
+            paths.append(path)
+        resolved[split] = paths
+    return resolved
+
+
 def generate_gro_mask(
         num_frames: int,
         height: int,
@@ -144,14 +385,13 @@ def generate_gro_mask(
         augment: bool = False,
         device: str | torch.device = 'cpu',
 ) -> torch.Tensor:
-    """Generate a GRO mask via CineVN's existing GROMaskFunc.
+    """Generate a GRO mask using the local port of CineVN's GROMaskFunc.
 
     Returns:
         Float mask [T, 1, H, W] (all readout rows share the same phase-encode mask).
         Applying it to kspace [T, C, H, W] yields y = M * kData.
     """
-    # Import lazily so the exact CineVN GRO implementation is reused.
-    from cinevn.data.subsample import GROMaskFunc
+    from .gro import GROMaskFunc
 
     mask_func = GROMaskFunc(accelerations=[int(acceleration)])
     mask_2d = mask_func(num_frames=num_frames, num_cols=width, seed=seed, augment=augment)  # [T, W]

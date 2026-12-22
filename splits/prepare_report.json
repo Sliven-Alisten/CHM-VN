@@ -1,0 +1,129 @@
+{
+  "manifest": "D:\\graduate_design\\CHM-VN\\splits\\split_manifest.json",
+  "data_root": "D:\\graduate_design\\CHM-VN\\data",
+  "seed": 42,
+  "ratios": {
+    "train": 0.8,
+    "val": 0.1,
+    "test": 0.1
+  },
+  "counts": {
+    "train": 124,
+    "val": 15,
+    "test": 16
+  },
+  "total_volumes": 155,
+  "shape_summary": {
+    "15x448x256x4": 82,
+    "14x448x256x4": 71,
+    "12x288x256x4": 1,
+    "11x384x256x4": 1
+  },
+  "input_check": {
+    "train": {
+      "file": "unknown_workId_LabMRI_T1SE_143452_00.h5",
+      "volume_id": "unknown_workId_LabMRI_T1SE_143452_00",
+      "kspace_shape": [
+        14,
+        4,
+        448,
+        256
+      ],
+      "target_shape": [
+        14,
+        448,
+        256
+      ],
+      "mask_shape": [
+        14,
+        1,
+        448,
+        256
+      ],
+      "mask_seed": 1491934679,
+      "y_shape": [
+        14,
+        4,
+        448,
+        256
+      ],
+      "sens_shape": [
+        14,
+        4,
+        448,
+        256
+      ],
+      "all_finite": true
+    },
+    "val": {
+      "file": "unknown_workId_LabMRI_T1SE_115750_00.h5",
+      "volume_id": "unknown_workId_LabMRI_T1SE_115750_00",
+      "kspace_shape": [
+        15,
+        4,
+        448,
+        256
+      ],
+      "target_shape": [
+        15,
+        448,
+        256
+      ],
+      "mask_shape": [
+        15,
+        1,
+        448,
+        256
+      ],
+      "mask_seed": 427388789,
+      "y_shape": [
+        15,
+        4,
+        448,
+        256
+      ],
+      "sens_shape": [
+        15,
+        4,
+        448,
+        256
+      ],
+      "all_finite": true
+    },
+    "test": {
+      "file": "unknown_workId_LabMRI_T1SE_154118_00.h5",
+      "volume_id": "unknown_workId_LabMRI_T1SE_154118_00",
+      "kspace_shape": [
+        15,
+        4,
+        448,
+        256
+      ],
+      "target_shape": [
+        15,
+        448,
+        256
+      ],
+      "mask_shape": [
+        15,
+        1,
+        448,
+        256
+      ],
+      "mask_seed": 1286558248,
+      "y_shape": [
+        15,
+        4,
+        448,
+        256
+      ],
+      "sens_shape": [
+        15,
+        4,
+        448,
+        256
+      ],
+      "all_finite": true
+    }
+  }
+}

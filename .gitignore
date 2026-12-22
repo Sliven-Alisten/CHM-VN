@@ -5,6 +5,7 @@ __pycache__/
 evaluations/
 runs/
 logs/
+data/
 dataset_cache.pkl
 cinevn_dirs.yaml
 optuna.db

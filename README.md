@@ -661,7 +661,7 @@ CineVN 原论文的 CG 模块采用数据一致性项与当前网络估计的正
 | `fft_norm` | ortho | 正交 FFT 归一化 |
 | `sampling_type` | `gro` | 使用 CineVN 内置的 GRO 变密度 Cartesian 采样 |
 
-这些默认值用于建立可复现的首版实验，不代表已经通过超参数搜索得到最优结果。配置项应允许命令行覆盖，并确保新增模型不会改变原 `configs/cine.yaml` 的默认行为。
+这些默认值用于建立可复现的首版实验，不代表已经通过超参数搜索得到最优结果。配置项应允许命令行覆盖。当前工程已整理为独立的 CHM-VN 项目，`configs/streaming_chm.yaml` 为唯一默认配置（原 CineVN 冗余代码与 `configs/cine.yaml` 已移除）。
 
 ### 8.3 工程接入顺序
 
@@ -671,7 +671,7 @@ CineVN 原论文的 CG 模块采用数据一致性项与当前网络估计的正
 2. 实现并测试单帧 SENSE 前向/伴随算子、复数 CG 和关闭 CHM 的单帧重建模型。
 3. 实现单通道 historyless U-Net、仅位于 Bottleneck 的局部 CHM（State Align + History Router）、各 Cascade 参数独立的 CHM 模块和逐 Cascade 复数数据一致性模块，确保数学定义与前向代码一致。
 4. 实现容量为 `L` 的帧级 FIFO 队列，每个队列项打包当前帧各 Cascade 的 Bottleneck 特征；实现 `step` 接口，再封装按时间/序列轴升序处理的 `forward_sequence`。
-5. 新增 `configs/streaming_chm.yaml`，接入 `run_CineVN.py` 或当前分支中的等价入口。
+5. 新增 `configs/streaming_chm.yaml`，按功能接入 `prepare_streaming_chm.py` / `check_streaming_chm.py` / `train_streaming_chm.py` / `evaluate_streaming_chm.py` / `infer_streaming_chm.py`（原 `run_CineVN.py` 已随冗余代码清理移除）。
 6. 添加单元测试、因果性测试和可复现的训练/推理配置，保留原 CineVN 作为基线。
 
 不要在未核实当前仓库接口的情况下臆造参数名或覆盖原有训练入口。具体命令应以仓库实际的参数解析器为准，并在实现完成后补充到本文档。
@@ -722,7 +722,7 @@ CineVN 原论文的 CG 模块采用数据一致性项与当前网络估计的正
 
 - Ghasemabadi et al., “Learning Truncated Causal History Model for Video Restoration,” NeurIPS 2024： [论文 PDF](https://papers.nips.cc/paper_files/paper/2024/file/309fd617a4168d592e543690fbd094db-Paper-Conference.pdf)。本项目 CHM 的 State Align Block、Top-k patch alignment 和 Frame History Router 以该论文为设计依据。
 - [TURTLE 官方 PyTorch 实现](https://github.com/Ascend-Research/Turtle)：用于核对 CHM 及整体视频因果架构的工程实现。
-- [CineVN 官方仓库](https://github.com/marcvornehm/CineVN)：欠采样掩码沿用该项目的 GRO 模式，预处理入口使用 `--mask_types gro`。
+- [CineVN 官方仓库](https://github.com/marcvornehm/CineVN)：欠采样掩码沿用该项目的 GRO 模式，当前工程已将所需 GRO 实现最小化移植到 `src/streaming_chm/gro.py`（保留原版权声明，与原实现输出逐元素一致）。
 
 ---
 
@@ -755,14 +755,15 @@ README 中应明确区分已经运行通过的测试、仅在合成数据上完�
 | `src/streaming_chm/unet.py` | 单通道 historyless U-Net：按第 4.2 节编码器定义 Down1 stride2 `1→4`、Down2 stride2 `4→16`、Bottleneck 两个双卷积残差块（16 通道），不添加 Stem；解码器对称上采样 + skip 融合 + 1×1 线性头 |
 | `src/streaming_chm/history.py` | 帧级 FIFO 历史状态、`FrameHistory`（入队 detach、切换序列清空、无效帧不入队） |
 | `src/streaming_chm/model.py` | `StreamingCHM`：每 Cascade 独立 `CHM_k`、可学习 `rho_k`/`lambda_k`、`step` 与 `forward_sequence` |
-| `src/streaming_chm/data.py` | LabMRI HDF5 数据适配、复用 CineVN `GROMaskFunc` 的 GRO 掩码、按 volume 划分、观测数据准备 |
+| `src/streaming_chm/data.py` | LabMRI HDF5 数据适配、8:1:1 清单读写与数据校验、按 volume 划分、观测数据准备 |
+| `src/streaming_chm/gro.py` | 从原 CineVN 最小化移植的 GRO 采样实现（`GROParam`/`GRO`/`GROMaskFunc`，保留版权声明，输出与原实现逐元素一致） |
 | `src/streaming_chm/losses.py`、`metrics.py` | 幅度 L1 监督、归一化 k-space 残差监控、L1/PSNR/SSIM/NRMSE 指标 |
 | `configs/streaming_chm.yaml` | 默认配置（字段对应第 8.2 节） |
-| `run_streaming_chm.py` | 统一入口：`check` / `train` / `evaluate`，支持 `--set key=value` 覆盖配置 |
-| `tests/test_streaming_chm.py` | 28 项 `unittest` 测试（无新增测试依赖） |
+| `prepare_streaming_chm.py` / `check_streaming_chm.py` / `train_streaming_chm.py` / `evaluate_streaming_chm.py` / `infer_streaming_chm.py` | 按功能拆分的根目录入口脚本；均支持 `--config`、`--set key=value`、`--device`、`--data-root` 覆盖配置 |
+| `tests/test_streaming_chm.py` | 32 项 `unittest` 测试（无新增测试依赖） |
 
 实现约定补充：
-- GRO 掩码直接调用 CineVN 的 `GROMaskFunc`，`acceleration=8`、`sampling_type=gro`；掩码种子为 `sha256(f"{mask_seed}:{volume_id}:{'fixed'|epoch}")` 前 8 位十六进制对 `2^31-1` 取模。验证/测试使用 `epoch=fixed`，训练按 epoch 变化；该种子及配置写入 `runs/.../config.yaml`、checkpoint 与评估 JSON。
+- GRO 掩码使用本地 `src/streaming_chm/gro.py` 中的 `GROMaskFunc`（从原 CineVN 最小化移植，已与原实现逐元素比对一致），`acceleration=8`、`sampling_type=gro`；掩码种子为 `sha256(f"{mask_seed}:{volume_id}:{'fixed'|epoch}")` 前 8 位十六进制对 `2^31-1` 取模。验证/测试使用 `epoch=fixed`，训练按 epoch 变化；该种子及配置写入 `runs/.../config.yaml`、checkpoint 与评估 JSON。
 - 灵敏度图只由当前帧 `mask * kData` 的中心 `calib_lines` 条相位编码线低分辨率重建并平滑、RSS 归一化，不读取全采样参考图或未来帧。
 - 单通道 U-Net 按第 4.2 节编码器定义实现：`Input 1×448×256 → Down1 stride2 1→4（4×224×128）→ Down2 stride2 4→16（16×112×64）→ Backbone 两个双卷积残差块（16×112×64）`，不添加 Stem，Bottleneck 为 16 通道，因此 CHM 的 `dim=16`（4 头，每头 4 通道）。解码器对应为：Up1 上采样 `16→4` 并拼接 Down1 特征（4 通道），Up2 上采样到原尺寸并拼接输入幅度（1 通道），Head 为 `1×1` 卷积 `4→1` 输出单通道幅度修正量。注意 README 第 4.4 节表格中仍保留旧的 `Stem 16→24→32` 描述，与第 4.2 节不一致；当前实现以第 4.2 节为准，4.4 节表格待同步。
 - State Align 的计算局部化：`local_candidate_index` 为每个 Query patch 生成 `search_window^2`（5×5 时 25 个）候选 patch 索引与越界有效标记，前向只对这些候选计算相似度、Top-k 与加权 Value 融合；`return_attn=True` 的完整 `N×N` 权重矩阵仅作测试/诊断用，在正常前向路径中不构造。默认配置下每个历史帧每个头相似度分数由 `112×112=12544` 降为 `112×25=2800`（Router 仍为 patch-token 全局注意力，整体复杂度并非等比例下降）。
@@ -773,18 +774,19 @@ README 中应明确区分已经运行通过的测试、仅在合成数据上完�
 ```bash
 conda activate cinevn
 python -m unittest tests.test_streaming_chm -v
-python run_streaming_chm.py check --file ../data/<volume>.h5
-python run_streaming_chm.py train --config configs/streaming_chm.yaml
-python run_streaming_chm.py evaluate --checkpoint runs/streaming_chm/checkpoints/best.pt --split test
-python run_streaming_chm.py evaluate --checkpoint runs/streaming_chm/checkpoints/best.pt --files ../data/<volume>.h5
+python prepare_streaming_chm.py --config configs/streaming_chm.yaml
+python check_streaming_chm.py --file data/<volume>.h5
+python train_streaming_chm.py --config configs/streaming_chm.yaml
+python evaluate_streaming_chm.py --checkpoint runs/streaming_chm/checkpoints/best.pt --split test
+python infer_streaming_chm.py --checkpoint runs/streaming_chm/checkpoints/best.pt --split test
 ```
 
-训练/评估常用覆盖示例：`--set model.use_chm=false`（无 CHM 基线）、`--set trainer.epochs=2`、`--set data.acceleration=8`、`--set data.max_frames=5`。`run_streaming_chm.py` 与测试会自动把 `src` 加入 `sys.path`，不改变原 `run_CineVN.py` 与 `configs/cine.yaml` 的行为。
+训练/评估常用覆盖示例：`--set model.use_chm=false`（无 CHM 基线）、`--set trainer.epochs=2`、`--set data.acceleration=8`、`--set data.max_frames=5`。各入口脚本与测试会自动把 `src` 加入 `sys.path`。原 CineVN 的入口、预处理、训练/推理包、旧配置与 checkpoint 已清理，不再依赖 `cinevn` 包。
 
 ### 13.3 已运行通过的测试（环境：RTX 4060 Laptop GPU / CUDA，PyTorch 2.0.1+cu118，Python 3.10.22）
 
-- `python -m unittest tests.test_streaming_chm -v`：**28 项全部通过**，覆盖数据读取与真实 HDF5 FFT/RSS 一致性、GRO 掩码复用与确定性、volume 级划分、未测位置/未来帧不影响当前测量与灵敏度图、FFT 往返、SENSE 伴随误差 `<1e-5`、CG 解析解一致、混合零残差 batch 与逐样本一致、非正曲率报错、U-Net 编码器严格符合第 4.2 节（无 Stem，`1→4→16` 加两个 16 通道残差块，Bottleneck 16 通道）、CHM 局部 `5×5` 窗口/边界裁剪/Top-k=5/越界屏蔽/历史为空旁路/参数按 Cascade 不共享、局部候选 gather 的 `local_sim` 形状 `[B, heads, N, 25]` 且与完整掩码参考实现的输出数值等价、FIFO 每帧只入队一次且 detach/无效帧不入队/切换序列清空、`step` 与 `forward_sequence` 一致、从预处理开始扰动未来帧时当前及更早帧输出不变、CHM 开关行为、连续 3 帧反向传播梯度有限且编码器/各解码头/各 CHM/各 `rho_k` 均有有限非零梯度、真实示例 `[1,15,448,256]` 全序列前向。
-- `run_streaming_chm.py check`：真实数据 `ifft2c` 与 `image_coil` 相对误差 `1.40e-7`，RSS 与 `image_sos` 相对误差 `5.15e-8`；默认模型参数量 `20,382`；首帧输出形状 `[1,448,256]` 且有限；GRO 每帧 32 条相位线（256/8）。
+- `python -m unittest tests.test_streaming_chm -v`：**32 项全部通过**，覆盖数据读取与真实 HDF5 FFT/RSS 一致性、GRO 掩码复用与确定性、volume 级划分、8:1:1 精确划分（155 个文件 → train 124 / val 15 / test 16）与可复现性、`prepare_dataset` 清单生成与每划分模型输入形状/有限性检查、CLI 通过 manifest 读取划分、掩码种子可复现性、未测位置/未来帧不影响当前测量与灵敏度图、FFT 往返、SENSE 伴随误差 `<1e-5`、CG 解析解一致、混合零残差 batch 与逐样本一致、非正曲率报错、U-Net 编码器严格符合第 4.2 节（无 Stem，`1→4→16` 加两个 16 通道残差块，Bottleneck 16 通道）、CHM 局部 `5×5` 窗口/边界裁剪/Top-k=5/越界屏蔽/历史为空旁路/参数按 Cascade 不共享、局部候选 gather 的 `local_sim` 形状 `[B, heads, N, 25]` 且与完整掩码参考实现的输出数值等价、FIFO 每帧只入队一次且 detach/无效帧不入队/切换序列清空、`step` 与 `forward_sequence` 一致、从预处理开始扰动未来帧时当前及更早帧输出不变、CHM 开关行为、连续 3 帧反向传播梯度有限且编码器/各解码头/各 CHM/各 `rho_k` 均有有限非零梯度、真实示例 `[1,15,448,256]` 全序列前向。
+- `check_streaming_chm.py`：真实数据 `ifft2c` 与 `image_coil` 相对误差 `1.40e-7`，RSS 与 `image_sos` 相对误差 `5.15e-8`；默认模型参数量 `20,382`；首帧输出形状 `[1,448,256]` 且有限；GRO 每帧 32 条相位线（256/8）。
 
 ### 13.4 真实示例数据冒烟实验（仅冒烟，不构成性能结论）
 
@@ -799,10 +801,174 @@ python run_streaming_chm.py evaluate --checkpoint runs/streaming_chm/checkpoints
 
 ### 13.5 仍未验证的内容
 
-- 全量 155 个示例 volume 的完整训练与收敛后精度对比；
+- 全量 155 个示例 volume 的完整训练与收敛后精度对比（当前已完成 8:1:1 划分、数据校验和少量 volume 的冒烟训练/推理，全量 124 个训练 volume 的完整训练尚未运行）；
 - 真实具有时间维度的动态/电影 MRI 数据上的时间保真度与收益；
 - 原始 CineVN 预训练模型在同一数据上的重跑（其输入需要 OCMR 风格 ISMRMRD/预处理产物，本次未改原流程，故未运行该对比）；
 - 多 Cascade/CG 次数/共享策略/`history_length`/局部与全局搜索等第 10 节消融实验；
 - 所有历史帧合并后统一 Top-k（global Top-k）与当前“每历史帧独立 Top-k”的消融对比（当前默认按 README 4.3 节保持每历史帧独立 Top-k，未实现 global Top-k 开关）；
 - 相位修正、复数输出头、真实复数参考标签与 `\perp`-loss；
 - 其他 GPU/CPU 型号与多卡 DDP 行为。
+
+---
+
+## 14. 数据集划分、预处理与训练/推理使用说明
+
+### 14.1 数据集划分（train : val : test = 8 : 1 : 1）
+
+数据位于项目根目录 `data/`，共 155 个 `.h5` volume。划分脚本按文件名的固定随机种子（默认 42）打乱后按 volume 切分，保证每个 volume 只出现在一个集合中：
+
+| 划分 | 文件数 | 比例 | 清单文件 |
+|---|---:|---:|---|
+| train | 124 | 80.0% | `splits/train.txt` |
+| val | 15 | 9.7% | `splits/val.txt` |
+| test | 16 | 10.3% | `splits/test.txt` |
+
+生成文件：
+- `splits/split_manifest.json`：划分比例、种子、各集合文件名及计数；
+- `splits/train.txt`、`splits/val.txt`、`splits/test.txt`：每行一个文件名；
+- `splits/prepare_report.json`：数据形状统计和每个划分的模型输入检查结果。
+
+数据形状统计（已由 `prepare` 校验全部 155 个文件）：`15×448×256×4` 82 个、`14×448×256×4` 71 个、`12×288×256×4` 1 个、`11×384×256×4` 1 个。训练/推理代码按 volume 逐条处理，自动适配不同帧数 T 和空间尺寸 H×W；四种形状的 Bottleneck `(H/4, W/4)` 均能被 `patch_size=8` 整除，无法整除时会明确抛出配置错误。已额外验证两个不同尺寸 volume（`12×288×256×4`、`11×384×256×4`）的完整序列前向输出形状和有限性正常。
+
+说明：当前 HDF5 元数据中的患者 ID 为 `unknown_patient`，无法实现患者级分组，因此按 volume 级划分；若后续获得真实患者 ID，应改为按患者分组划分以避免同一患者跨集合泄漏。
+
+### 14.2 数据预处理（H5 → 模型输入）
+
+`src/streaming_chm/data.py` 负责将原始 H5 转为模型输入，无需额外生成约 10GB 的冗余缓存文件：
+
+1. `prepare` 阶段校验每个 H5 的必需字段 `kData`、`image_sos`（以及可选的 `image_coil`）、形状和复数 dtype，并写入划分清单与报告；
+2. 训练/推理时 `load_volume` 将 `kData (1,T,H,W,C)` 转为 `kspace [T,C,H,W]`，将 `image_sos` 转为 `target_mag [T,H,W] = abs(image_sos[...,0])`；
+3. `generate_gro_mask` 调用本地移植的 `src/streaming_chm/gro.py` 中的 `GROMaskFunc`（`sampling_type=gro`，默认 `acceleration=8`），生成 `[T,1,H,W]` 掩码；
+4. `prepare_observed_data` 计算欠采样测量 `y = mask * kspace`，并仅用当前帧已测中心校准线估计灵敏度图 `sens [T,C,H,W]`；
+5. `prepare` 对 train/val/test 各抽取一个 volume 执行完整模型输入转换，形状和 `all_finite` 结果记录在 `splits/prepare_report.json`（本次三者均为 `all_finite=true`）。
+
+重新划分并校验（会重建清单并覆盖旧清单）：
+
+```bash
+conda activate cinevn
+cd /d/graduate_design/CHM-VN
+python prepare_streaming_chm.py --config configs/streaming_chm.yaml --force
+```
+
+### 14.3 完整训练
+
+训练入口为 `train_streaming_chm.py`，默认配置自动读取 `splits/split_manifest.json` 的 train（124 个 volume）和 val（15 个 volume）：
+
+```bash
+python train_streaming_chm.py --config configs/streaming_chm.yaml --device cuda
+```
+
+训练实现要点：
+- 每个 volume 按帧顺序逐帧调用 `model.step`，显式维护长度 `history_length=2` 的 FIFO 状态，历史特征入队时 detach；
+- 损失为幅度 L1（默认 `normalize_for_loss=true`，按帧最大幅度归一化），同步监控归一化 k-space 残差；
+- Adam 优化器，逐帧反向传播并在每个 volume 上累积梯度后更新参数，带梯度裁剪；
+- 每个 epoch 在 val 划分上计算幅度域指标与 `kspace_residual`，分别保存 `runs/streaming_chm/checkpoints/best.pt`、`last.pt`、`metrics.jsonl` 和解析后的 `config.yaml`。
+
+注意日志尺度：`train_mag_l1` 为归一化 L1；`val_mag_l1` 为原始幅度尺度，比较趋势时应使用 `val_mag_l1_norm`。
+
+小规模冒烟命令（只使用 1 个训练 volume、前 5 帧，2 epoch）：
+
+```bash
+python train_streaming_chm.py --device cuda \
+  --output-dir runs/streaming_chm_manifest_smoke \
+  --epochs 2 \
+  --set data.max_frames=5 \
+  --set data.max_train_volumes=1 \
+  --set data.max_val_volumes=1
+```
+
+无 CHM 基线：
+
+```bash
+python train_streaming_chm.py --device cuda --set model.use_chm=false \
+  --output-dir runs/streaming_chm_nochm
+```
+
+其他常用覆盖：`--epochs N`、`--lr 1e-3`、`--set data.acceleration=8`、`--set data.calib_lines=16`。
+
+本次已实际运行 manifest 驱动的冒烟训练：`[split] manifest counts: train=124 val=15 test=16`，`[split] using train=1 val=1`，参数量 `20,382`；2 epoch 后训练日志与 checkpoint 保存正常（产物位于 `runs/streaming_chm_manifest_smoke/`）。**全量 124 个 volume 的完整 5 epoch 训练尚未在本轮运行**，需要你在 GPU 上执行上述完整训练命令。
+
+### 14.4 推理与评估
+
+`evaluate` 与 `infer` 均基于同一套逐帧流式推理代码（`model.step` 顺序递推 FIFO 状态），支持 `--split val|test` 或 `--files <volume.h5...>` 指定数据。
+
+评估（输出指标与资源 JSON，不强制保存预测文件）：
+
+```bash
+python evaluate_streaming_chm.py \
+  --checkpoint runs/streaming_chm/checkpoints/best.pt \
+  --split test \
+  --device cuda \
+  --output runs/streaming_chm/test_metrics.json
+```
+
+推理（保存每个 volume 的幅度预测 `.pt`，包含 `pred_mag [T,H,W]`、`target_mag`、`volume_id`）：
+
+```bash
+python infer_streaming_chm.py \
+  --checkpoint runs/streaming_chm/checkpoints/best.pt \
+  --split test \
+  --device cuda \
+  --save-preds runs/streaming_chm/infer_preds \
+  --output runs/streaming_chm/infer_metrics.json
+```
+
+进一步常用选项：
+- 只推理少数 volume：`--max-volumes 1` 或 `--files data/<volume>.h5`；
+- 指定完整帧：若加载的 checkpoint 配置里有 `data.max_frames`，用 `--set data.max_frames=null` 覆盖；
+- 兼容不同模型配置：`--set model.use_chm=false` 仅应与对应无 CHM checkpoint 配置一起使用。
+
+本次已使用 manifest 划分的 test 第一个 volume（`unknown_workId_LabMRI_T1SE_154118_00.h5`，15 帧）实际运行 `infer` 冒烟：
+- 输出文件：`runs/streaming_chm_manifest_smoke/infer_preds/unknown_workId_LabMRI_T1SE_154118_00.pt`；
+- 指标 JSON：`runs/streaming_chm_manifest_smoke/infer_metrics.json`；
+- 该次冒烟结果为 `mag_l1=325.06`、`PSNR=18.684`、`SSIM=0.4353`、`NRMSE=0.7081`、`kspace_residual=0.004882`（仅 2 epoch × 5 帧训练，远未收敛，仅证明推理流程可运行，不作为最终性能结论）。
+
+---
+
+## 15. 整理后的项目结构
+
+原 CineVN 的冗余代码（`run_CineVN.py`、`run_inference_mrd.py`、`run_pics.py`、`run_preprocessing.py`、`configs/cine.yaml`、`cinevn_dirs_template.yaml`、`data_attributes/`、`evaluation/`、`fig/`、`models/`、`src/bart`、`src/cinevn`、`src/cinevn_pl`、`src/helpers`、`src/sampling_patterns`、`requirements_core.txt`）已清理。原实现中 CHM-VN 仍需的 GRO 采样逻辑已最小化移植到 `src/streaming_chm/gro.py`，并与原 CineVN 实现逐元素比对一致；`LICENSE.md` 保留用于移植代码的版权声明。
+
+整理后的项目结构：
+
+```text
+CHM-VN/
+├─ configs/
+│  └─ streaming_chm.yaml        # 唯一默认配置
+├─ data/                        # 原始 HDF5 数据（11GB，已加入 .gitignore）
+├─ splits/
+│  ├─ split_manifest.json       # 8:1:1 volume 划分清单（124/15/16，seed=42）
+│  ├─ train.txt / val.txt / test.txt
+│  └─ prepare_report.json       # 数据形状统计与模型输入检查
+├─ src/streaming_chm/
+│  ├─ model.py                  # StreamingCHM：逐帧 step / forward_sequence
+│  ├─ chm.py                    # 局部 5×5 State Align + Top-k + Frame History Router
+│  ├─ unet.py                   # 单通道 historyless U-Net（第 4.2 节结构）
+│  ├─ fft_sense.py              # 中心化 FFT、SENSE 前向/伴随、灵敏度估计
+│  ├─ cg.py                     # 复数 CG 数据一致性
+│  ├─ history.py                # 帧级 FIFO 状态
+│  ├─ data.py                   # HDF5 适配、划分清单、GRO 掩码、观测数据准备
+│  ├─ gro.py                    # 从 CineVN 最小化移植的 GRO 采样
+│  ├─ losses.py                 # 幅度 L1 与 k-space 残差
+│  ├─ metrics.py                # L1/PSNR/SSIM/NRMSE
+│  ├─ config.py                 # 配置加载/覆盖、路径、设备、随机种子、模型构建、划分读取
+│  ├─ prepare.py                # run_prepare 数据处理命令 + prepare_volume 单 volume 输入准备
+│  ├─ check.py                  # run_check 数据/单帧模型基础检查
+│  ├─ training.py               # run_train 训练与验证循环
+│  ├─ evaluation.py             # run_evaluate 流式评估与推理（evaluate/infer 共用）
+│  └─ __init__.py
+├─ tests/test_streaming_chm.py  # 32 项 unittest
+├─ prepare_streaming_chm.py     # 数据处理入口
+├─ check_streaming_chm.py       # 数据与单帧模型基础检查入口
+├─ train_streaming_chm.py       # 训练入口
+├─ evaluate_streaming_chm.py    # 评估入口
+├─ infer_streaming_chm.py       # 推理入口
+├─ requirements.txt             # h5py, numpy, PyYAML, torch, torchmetrics
+├─ pyproject.toml               # CHM-VN 项目元信息
+├─ LICENSE.md                   # 移植代码版权声明
+└─ README.md
+```
+
+原 `run_streaming_chm.py` 已删除并拆分为根目录下 5 个独立功能脚本（`prepare_streaming_chm.py`、`check_streaming_chm.py`、`train_streaming_chm.py`、`evaluate_streaming_chm.py`、`infer_streaming_chm.py`），每个脚本内置自己的参数解析；具体逻辑仍按职责拆分到 `config.py`（配置/模型构建/划分读取）、`prepare.py`（数据处理）、`check.py`（基础检查）、`training.py`（训练）和 `evaluation.py`（评估与推理）。
+
+清理与拆分后已重新运行 `python -m unittest tests.test_streaming_chm -v`，**32 项测试全部通过**；`prepare`、`check`、`train`、`infer` 子命令均已实际冒烟运行通过。当前代码只依赖 `torch`、`torchmetrics`、`numpy`、`h5py`、`PyYAML`。

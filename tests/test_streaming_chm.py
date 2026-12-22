@@ -9,20 +9,25 @@ from __future__ import annotations
 import json
 import math
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
+import h5py
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / 'src'
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from streaming_chm.cg import complex_cg
 from streaming_chm.chm import CausalHistoryModel
 from streaming_chm.data import (
-    data_check, discover_h5_files, generate_gro_mask, load_volume, prepare_observed_data, split_volume_files,
+    data_check, discover_h5_files, generate_gro_mask, load_split_manifest, load_volume, mask_seed_for_volume,
+    prepare_dataset, prepare_observed_data, split_filenames_exact, split_volume_files, validate_volume_file,
 )
 from streaming_chm.fft_sense import estimate_sens_from_kspace, fft2c, ifft2c, sense_adjoint, sense_forward
 from streaming_chm.history import FrameHistory, StreamingState
@@ -31,8 +36,17 @@ from streaming_chm.metrics import summarize_metrics
 from streaming_chm.model import StreamingCHM
 
 DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-DATA_FILE = ROOT.parent / 'data' / 'unknown_workId_LabMRI_T1SE_074922_00.h5'
+DATA_FILE = ROOT / 'data' / 'unknown_workId_LabMRI_T1SE_074922_00.h5'
 CONFIG_FILE = ROOT / 'configs' / 'streaming_chm.yaml'
+
+
+def _write_synthetic_h5(path: Path, seed: int = 0, t: int = 2, c: int = 2, h: int = 8, w: int = 16) -> None:
+    g = torch.Generator().manual_seed(seed)
+    k = torch.complex(torch.randn((1, t, h, w, c), generator=g), torch.randn((1, t, h, w, c), generator=g))
+    sos = torch.complex(torch.randn((1, t, h, w, 1), generator=g), torch.randn((1, t, h, w, 1), generator=g))
+    with h5py.File(path, 'w') as hf:
+        hf.create_dataset('kData', data=k.numpy().astype('complex64'))
+        hf.create_dataset('image_sos', data=sos.numpy().astype('complex64'))
 
 
 def _rand_complex(shape, seed=0, device=DEVICE):
@@ -82,6 +96,9 @@ class TestDataAndConfig(unittest.TestCase):
         self.assertEqual(m['lambda_init'], 0.1)
         self.assertEqual(m['fft_norm'], 'ortho')
         self.assertEqual(m['sampling_type'], 'gro')
+        self.assertEqual(cfg['data']['root'], 'data')
+        self.assertEqual(cfg['data']['split_seed'], 42)
+        self.assertEqual(cfg['data']['split_manifest'], 'splits/split_manifest.json')
 
     @unittest.skipUnless(DATA_FILE.is_file(), 'example data file not present')
     def test_real_h5_shapes_and_fft_consistency(self):
@@ -99,7 +116,7 @@ class TestDataAndConfig(unittest.TestCase):
         self.assertEqual(sample.target_mag.dtype, torch.float32)
         self.assertTrue(torch.isfinite(sample.kspace).all())
 
-    def test_gro_mask_reuses_cinevn_and_is_deterministic(self):
+    def test_gro_mask_is_deterministic(self):
         m1 = generate_gro_mask(4, 64, 128, acceleration=8, seed=7)
         m2 = generate_gro_mask(4, 64, 128, acceleration=8, seed=7)
         self.assertEqual(m1.shape, (4, 1, 64, 128))
@@ -221,6 +238,86 @@ class TestOperatorsAndCG(unittest.TestCase):
         x0 = torch.zeros_like(rhs)
         with self.assertRaises(RuntimeError):
             complex_cg(lambda v: -v, rhs, x0, steps=1)
+
+
+class TestSplitAndPrepare(unittest.TestCase):
+    def test_split_filenames_exact_8_1_1_counts_and_reproducibility(self):
+        names = [f'vol_{i:04d}.h5' for i in range(155)]
+        splits = split_filenames_exact(names, 0.8, 0.1, 0.1, seed=42)
+        self.assertEqual({k: len(v) for k, v in splits.items()}, {'train': 124, 'val': 15, 'test': 16})
+        all_names = [n for vals in splits.values() for n in vals]
+        self.assertEqual(len(all_names), len(set(all_names)))
+        self.assertEqual(set(all_names), set(names))
+        splits_again = split_filenames_exact(names, 0.8, 0.1, 0.1, seed=42)
+        self.assertEqual(splits, splits_again)
+        splits_other = split_filenames_exact(names, 0.8, 0.1, 0.1, seed=7)
+        self.assertNotEqual(splits, splits_other)
+        self.assertEqual({k: len(v) for k, v in splits_other.items()}, {'train': 124, 'val': 15, 'test': 16})
+
+    def test_prepare_dataset_manifest_and_model_ready_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'data'
+            root.mkdir()
+            for i in range(3):
+                _write_synthetic_h5(root / f'vol_{i}.h5', seed=i)
+            manifest_path = Path(tmp) / 'splits' / 'split_manifest.json'
+            result = prepare_dataset(
+                root, manifest_path, train_fraction=0.8, val_fraction=0.1, test_fraction=0.1,
+                seed=42, acceleration=4, calib_lines=4, smooth_sigma=1.0,
+            )
+            self.assertFalse(result['reused'])
+            self.assertEqual(result['manifest']['counts'], {'train': 1, 'val': 1, 'test': 1})
+            self.assertTrue(manifest_path.is_file())
+            for split in ('train', 'val', 'test'):
+                self.assertTrue((manifest_path.parent / f'{split}.txt').is_file())
+                info = result['report']['input_check'][split]
+                self.assertTrue(info['all_finite'])
+                self.assertEqual(info['kspace_shape'], [2, 2, 8, 16])
+                self.assertEqual(info['mask_shape'], [2, 1, 8, 16])
+                self.assertEqual(info['y_shape'], [2, 2, 8, 16])
+                self.assertEqual(info['sens_shape'], [2, 2, 8, 16])
+            loaded = load_split_manifest(manifest_path, root)
+            self.assertEqual(sum(len(v) for v in loaded.values()), 3)
+            for split in ('train', 'val', 'test'):
+                self.assertTrue(all(p.is_file() for p in loaded[split]))
+            reused = prepare_dataset(
+                root, manifest_path, acceleration=4, calib_lines=4, smooth_sigma=1.0, seed=42, force=False,
+            )
+            self.assertTrue(reused['reused'])
+            with self.assertRaises(FileNotFoundError):
+                load_split_manifest(manifest_path, Path(tmp) / 'missing_root')
+
+    def test_cli_split_uses_manifest(self):
+        from streaming_chm.config import resolve_split
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'data'
+            root.mkdir()
+            for i in range(6):
+                _write_synthetic_h5(root / f'vol_{i}.h5', seed=i)
+            manifest_path = Path(tmp) / 'splits' / 'split_manifest.json'
+            result = prepare_dataset(root, manifest_path, seed=42, acceleration=4, calib_lines=4, smooth_sigma=1.0)
+            cfg = {
+                'data': {
+                    'root': str(root), 'split_manifest': str(manifest_path),
+                    'train_files': [], 'val_files': [], 'test_files': [],
+                    'train_fraction': 0.8, 'val_fraction': 0.1, 'test_fraction': 0.1,
+                },
+                'trainer': {'seed': 42},
+            }
+            splits = resolve_split(cfg)
+            expected = result['manifest']['splits']
+            for split in ('train', 'val', 'test'):
+                self.assertEqual([p.name for p in splits[split]], expected[split])
+            cfg['data']['split_manifest'] = str(Path(tmp) / 'missing_manifest.json')
+            with self.assertRaises(FileNotFoundError):
+                resolve_split(cfg)
+
+    def test_mask_seed_for_volume_reproducible(self):
+        a = mask_seed_for_volume(42, 'volume_a', epoch=None)
+        self.assertEqual(a, mask_seed_for_volume(42, 'volume_a', epoch=None))
+        self.assertNotEqual(a, mask_seed_for_volume(42, 'volume_a', epoch=0))
+        self.assertNotEqual(a, mask_seed_for_volume(42, 'volume_b', epoch=None))
+        self.assertGreaterEqual(a, 0)
 
 
 class TestUnetArchitecture(unittest.TestCase):
