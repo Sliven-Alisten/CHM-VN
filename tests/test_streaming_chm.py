@@ -84,7 +84,7 @@ class TestDataAndConfig(unittest.TestCase):
         with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
             cfg = yaml.safe_load(f)
         m = cfg['model']
-        self.assertEqual(m['num_cascades'], 3)
+        self.assertEqual(m['num_cascades'], 10)
         self.assertEqual(m['cg_iterations'], 3)
         self.assertEqual(m['history_length'], 2)
         self.assertEqual(m['use_chm'], True)

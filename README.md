@@ -654,7 +654,7 @@ CineVN 原论文的 CG 模块采用数据一致性项与当前网络估计的正
 
 | 配置项 | 默认值 | 说明 |
 |---|---:|---|
-| `num_cascades` | 3 | 展开阶段数 `K` |
+| `num_cascades` | 10 | 展开阶段数 `K` |
 | `cg_iterations` | 3 | 每个 Cascade 的 CG 迭代次数 `J` |
 | `history_length` | 2 | 历史队列长度 `L` |
 | `use_chm` | true | 是否启用 Bottleneck 因果历史特征融合 |
@@ -795,18 +795,18 @@ python infer_streaming_chm.py --checkpoint runs/streaming_chm/checkpoints/best.p
 ### 13.3 已运行通过的测试（环境：RTX 4060 Laptop GPU / CUDA，PyTorch 2.0.1+cu118，Python 3.10.22）
 
 - `python -m unittest tests.test_streaming_chm -v`：**33 项全部通过**，覆盖数据读取与真实 HDF5 FFT/RSS 一致性、GRO 掩码复用与确定性、volume 级划分、8:1:1 精确划分（155 个文件 → train 124 / val 15 / test 16）与可复现性、`prepare_dataset` 清单生成与每划分模型输入形状/有限性检查、CLI 通过 manifest 读取划分、掩码种子可复现性、未测位置/未来帧不影响当前测量与灵敏度图、FFT 往返、SENSE 伴随误差 `<1e-5`、CG 解析解一致、混合零残差 batch 与逐样本一致、非正曲率报错、U-Net 编码器严格符合第 4.2 节（含 Stem，`1→16→24→32` 加两个 32 通道残差块，Bottleneck 32 通道，解码 `32→24→16→1`）、CHM 局部 `5×5` 窗口/边界裁剪/Top-k=5/越界屏蔽/历史为空旁路/参数按 Cascade 不共享、局部候选 gather 的 `local_sim` 形状 `[B, heads, N, 25]` 且与完整掩码参考实现的输出数值等价、FIFO 每帧只入队一次且 detach/无效帧不入队/切换序列清空、`step` 与 `forward_sequence` 一致、从预处理开始扰动未来帧时当前及更早帧输出不变、CHM 开关行为、连续 3 帧反向传播梯度有限且编码器/各解码头/各 CHM/各 `rho_k` 均有有限非零梯度、联合训练损失公式与梯度（含 `lambda_dc` 加权 DC Loss、`valid_mask` 排除无效帧）、真实示例 `[1,15,448,256]` 全序列前向。
-- `check_streaming_chm.py`：真实数据 `ifft2c` 与 `image_coil` 相对误差 `1.40e-7`，RSS 与 `image_sos` 相对误差 `5.15e-8`；当前含 Stem 结构默认模型参数量 `142,402`（无 CHM 为 `117,334`）；首帧输出形状 `[1,448,256]` 且有限；GRO 每帧 32 条相位线（256/8）。
+- `check_streaming_chm.py`：真实数据 `ifft2c` 与 `image_coil` 相对误差 `1.40e-7`，RSS 与 `image_sos` 相对误差 `5.15e-8`；当前含 Stem 结构默认模型参数量 `363,196`（10 Cascade，无 CHM 为 `279,636`）；首帧输出形状 `[1,448,256]` 且有限；GRO 每帧 32 条相位线（256/8）。
 
 ### 13.4 真实示例数据冒烟实验（仅冒烟，不构成性能结论）
 
-设置：训练 1 个 volume 的前 5 帧、2 epoch；在同一验证 volume 的 15 帧上做逐帧流式评估；`acceleration=8`、`calib_lines=16`、默认 3 Cascade / 3 CG 迭代 / `history_length=2`。示例数据的 `15` 为 Z 轴切片索引，仅作为有序代理序列使用，**不等同于真实动态 MRI 时间帧**。日志与 checkpoint 位于 `runs/streaming_chm_smoke/` 与 `runs/streaming_chm_smoke_nochm/`。
+设置：训练 1 个 volume 的前 5 帧、2 epoch；在同一验证 volume 的 15 帧上做逐帧流式评估；`acceleration=8`、`calib_lines=16`、当时默认 3 Cascade / 3 CG 迭代 / `history_length=2`（当前默认 10 Cascade）。示例数据的 `15` 为 Z 轴切片索引，仅作为有序代理序列使用，**不等同于真实动态 MRI 时间帧**。日志与 checkpoint 位于 `runs/streaming_chm_smoke/` 与 `runs/streaming_chm_smoke_nochm/`。
 
 | 版本 | 参数量 | 首帧延迟(ms) | 稳态单帧(ms) | 吞吐(fps) | 峰值显存(MB) | mag_l1 | PSNR | SSIM | NRMSE | kspace_residual |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | CHM（history=2） | 20,382 | 207.16 | 67.38 | 13.04 | 433.25 | 471.77 | 17.364 | 0.5495 | 0.7673 | 0.005494 |
 | 无 CHM | 13,218 | 218.76 | 46.90 | 17.14 | 433.21 | 471.77 | 17.364 | 0.5495 | 0.7673 | 0.005494 |
 
-说明：表中参数量、延迟与指标为加入 U-Net Stem 与大通道结构前的历史测量记录（当时 `CHM=20,382`、`无 CHM=13,218`）；当前含 Stem 结构参数量为 `142,402` / `117,334`，延迟与指标需重新测量。仅 2 epoch × 5 帧的训练远未收敛，两版本指标基本一致，不能据此判断 CHM 的重建收益；本表只验证了训练/评估流程可运行、指标与资源开销可记录。将 State Align 改为局部候选 gather 后，模型输出与优化前数值等价（测试验证），说明局部化改写没有改变模型语义；每个历史帧每个头的匹配相似度计算量由 `N²=12544` 降为 `N×25=2800`，但 Router 仍为 patch-token 全局注意力，且 gather 有额外显存带宽开销，整体延迟不会等比例下降。本次为单次测量，GPU 频率/预热对延迟影响明显（同一设备此前重复测量已出现数倍波动），延迟数据仅作流程记录，不用于性能结论；正式对比需要预热并多次统计。
+说明：表中参数量、延迟与指标为加入 U-Net Stem 与大通道结构前的历史测量记录（当时 `CHM=20,382`、`无 CHM=13,218`）；当前含 Stem 结构（10 Cascade）参数量为 `363,196` / `279,636`，延迟与指标需重新测量。仅 2 epoch × 5 帧的训练远未收敛，两版本指标基本一致，不能据此判断 CHM 的重建收益；本表只验证了训练/评估流程可运行、指标与资源开销可记录。将 State Align 改为局部候选 gather 后，模型输出与优化前数值等价（测试验证），说明局部化改写没有改变模型语义；每个历史帧每个头的匹配相似度计算量由 `N²=12544` 降为 `N×25=2800`，但 Router 仍为 patch-token 全局注意力，且 gather 有额外显存带宽开销，整体延迟不会等比例下降。本次为单次测量，GPU 频率/预热对延迟影响明显（同一设备此前重复测量已出现数倍波动），延迟数据仅作流程记录，不用于性能结论；正式对比需要预热并多次统计。
 
 ### 13.5 仍未验证的内容
 
@@ -895,7 +895,7 @@ python train_streaming_chm.py --device cuda --set model.use_chm=false \
 
 其他常用覆盖：`--epochs N`、`--lr 1e-3`、`--set data.acceleration=8`、`--set data.calib_lines=16`。
 
-此前已实际运行 manifest 驱动的冒烟训练（为加入 U-Net Stem 前的结构）：`[split] manifest counts: train=124 val=15 test=16`，`[split] using train=1 val=1`，参数量 `20,382`；2 epoch 后训练日志与 checkpoint 保存正常（产物位于 `runs/streaming_chm_manifest_smoke/`）。当前含 Stem 结构参数量为 `142,402`，需重新执行上述冒烟/完整训练命令确认；**全量 124 个 volume 的完整 5 epoch 训练尚未在本轮运行**，需要你在 GPU 上执行上述完整训练命令。
+此前已实际运行 manifest 驱动的冒烟训练（为加入 U-Net Stem 前的结构）：`[split] manifest counts: train=124 val=15 test=16`，`[split] using train=1 val=1`，参数量 `20,382`；2 epoch 后训练日志与 checkpoint 保存正常（产物位于 `runs/streaming_chm_manifest_smoke/`）。当前含 Stem 结构（10 Cascade）参数量为 `363,196`，需重新执行上述冒烟/完整训练命令确认；**全量 124 个 volume 的完整 5 epoch 训练尚未在本轮运行**，需要你在 GPU 上执行上述完整训练命令。
 
 ### 14.4 推理与评估
 

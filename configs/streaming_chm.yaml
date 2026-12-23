@@ -24,7 +24,7 @@ data:
   sens_eps: 1.0e-6
 
 model:
-  num_cascades: 3
+  num_cascades: 10
   cg_iterations: 3
   history_length: 2
   use_chm: true

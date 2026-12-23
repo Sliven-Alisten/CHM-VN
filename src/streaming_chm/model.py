@@ -34,7 +34,7 @@ class StreamingCHM(nn.Module):
 
     def __init__(
             self,
-            num_cascades: int = 3,
+            num_cascades: int = 10,
             cg_iterations: int = 3,
             history_length: int = 2,
             use_chm: bool = True,
