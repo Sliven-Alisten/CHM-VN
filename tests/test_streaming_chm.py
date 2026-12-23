@@ -324,36 +324,44 @@ class TestSplitAndPrepare(unittest.TestCase):
 
 
 class TestUnetArchitecture(unittest.TestCase):
-    def test_encoder_matches_readme_4_2_definition_without_stem(self):
+    def test_encoder_matches_readme_4_2_definition_with_stem(self):
         from streaming_chm.unet import DoubleConvResBlock, SingleChannelDecoder, SingleChannelEncoder
         enc = SingleChannelEncoder().to(DEVICE)
         dec = SingleChannelDecoder().to(DEVICE)
         module_names = [name.lower() for name, _ in enc.named_modules()]
-        self.assertFalse(any('stem' in name for name in module_names))
+        self.assertTrue(any('stem' in name for name in module_names))
 
+        stem_conv = enc.stem[0]
         down1_conv = enc.down1[0]
         down2_conv = enc.down2[0]
-        self.assertEqual((down1_conv.in_channels, down1_conv.out_channels), (1, 4))
+        self.assertEqual((stem_conv.in_channels, stem_conv.out_channels), (1, 16))
+        self.assertEqual(tuple(stem_conv.stride), (1, 1))
+        self.assertEqual((down1_conv.in_channels, down1_conv.out_channels), (16, 24))
         self.assertEqual(tuple(down1_conv.stride), (2, 2))
-        self.assertEqual((down2_conv.in_channels, down2_conv.out_channels), (4, 16))
+        self.assertEqual((down2_conv.in_channels, down2_conv.out_channels), (24, 32))
         self.assertEqual(tuple(down2_conv.stride), (2, 2))
         self.assertEqual(len(enc.backbone), 2)
         for block in enc.backbone:
             self.assertIsInstance(block, DoubleConvResBlock)
-            self.assertEqual(block.conv1.in_channels, 16)
-            self.assertEqual(block.conv1.out_channels, 16)
+            self.assertEqual(block.conv1.in_channels, 32)
+            self.assertEqual(block.conv1.out_channels, 32)
+
+        self.assertEqual((dec.up1_conv[0].in_channels, dec.up1_conv[0].out_channels), (32, 24))
+        self.assertEqual((dec.fuse1[0].in_channels, dec.fuse1[0].out_channels), (24 + 24, 24))
+        self.assertEqual((dec.fuse2[0].in_channels, dec.fuse2[0].out_channels), (24 + 16, 16))
+        self.assertEqual((dec.head.in_channels, dec.head.out_channels), (16, 1))
 
         mag = torch.randn(2, 1, 64, 32, device=DEVICE)
         bottleneck, skips = enc(mag)
-        self.assertEqual(bottleneck.shape, (2, 16, 16, 8))
-        self.assertEqual(skips[0].shape, (2, 1, 64, 32))
-        self.assertEqual(skips[1].shape, (2, 4, 32, 16))
+        self.assertEqual(bottleneck.shape, (2, 32, 16, 8))
+        self.assertEqual(skips[0].shape, (2, 16, 64, 32))
+        self.assertEqual(skips[1].shape, (2, 24, 32, 16))
         delta_mag = dec(bottleneck, skips)
         self.assertEqual(delta_mag.shape, (2, 1, 64, 32))
 
         model = _small_model()
-        self.assertEqual(model.BOTTLENECK_CHANNELS, 16)
-        self.assertEqual(model.chms[0].dim, 16)
+        self.assertEqual(model.BOTTLENECK_CHANNELS, 32)
+        self.assertEqual(model.chms[0].dim, 32)
 
 
 class TestCHM(unittest.TestCase):
@@ -481,7 +489,7 @@ class TestCHM(unittest.TestCase):
         # every CHM has its own Q/K/V projections and router temperature / out_proj
         for chm in model.chms:
             self.assertIsNotNone(chm.state_align)
-            self.assertEqual(chm.state_align.q_proj.weight.shape[0], 16)
+            self.assertEqual(chm.state_align.q_proj.weight.shape[0], 32)
             self.assertIsNotNone(chm.router)
             self.assertEqual(chm.router.temperature.numel(), model.chm_heads)
 
@@ -513,7 +521,7 @@ class TestStreamingBehaviour(unittest.TestCase):
                 self.assertEqual(len(item.features), model.num_cascades)
                 for feat in item.features:
                     self.assertFalse(feat.requires_grad)
-                    self.assertEqual(feat.shape, (1, 16, 32, 16))
+                    self.assertEqual(feat.shape, (1, 32, 32, 16))
         # invalid frames never enter the FIFO
         before_items = [it.frame_id for it in state.items]
         _, state2 = model.step(y[:, 0], mask[:, 0], sens[:, 0], state=state, frame_id=5, valid=False, sequence_id=0)

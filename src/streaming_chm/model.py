@@ -19,7 +19,8 @@ class StreamingCHM(nn.Module):
     """Causal streaming reconstruction model described in README.
 
     Each Cascade:
-      1. magnitude |x_t^k| -> historyless single-channel U-Net encoder
+      1. magnitude |x_t^k| -> historyless single-channel U-Net encoder (Stem 1->16,
+         Down1 16->24, Down2 24->32, 32-channel bottleneck)
       2. bottleneck feature F_t^k -> cascade-specific CHM_k reading past
          bottleneck features of the same cascade from a FIFO queue
       3. decoder -> single-channel delta magnitude -> phase-preserving complex z_t^k
@@ -29,7 +30,7 @@ class StreamingCHM(nn.Module):
     (K detached bottleneck features) is pushed exactly once after the last cascade.
     """
 
-    BOTTLENECK_CHANNELS = 16
+    BOTTLENECK_CHANNELS = 32
 
     def __init__(
             self,
