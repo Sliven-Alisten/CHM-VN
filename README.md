@@ -1,6 +1,6 @@
 # CHM-VN：基于因果历史建模与物理数据一致性的 MRI 逐帧重建
 
-基于 [CineVN](https://github.com/marcvornehm/CineVN) 的展开式重建框架与 [TURTLE](https://github.com/Ascend-Research/Turtle) 的因果历史建模思想，CHM-VN 利用已完成重建的历史帧辅助当前帧恢复。本文为新版目标设计规范，尚未代表实现或实验已经通过验证。
+基于 [CineVN](https://github.com/marcvornehm/CineVN) 的展开式重建框架与 [TURTLE](https://github.com/Ascend-Research/Turtle) 的因果历史建模思想，CHM-VN 利用已完成重建的历史帧辅助当前帧恢复。本文为新版设计规范；当前实现已通过单元与冒烟测试，正式全量训练尚未运行。
 
 ## 1. 整体架构
 
@@ -227,6 +227,7 @@ python prepare_streaming_chm.py --config configs/streaming_chm.yaml
 python check_streaming_chm.py --config configs/streaming_chm.yaml --device cuda
 python train_streaming_chm.py --config configs/streaming_chm.yaml --device cuda
 python train_streaming_chm.py --device cuda --set model.use_chm=false --output-dir runs/no_chm
+python train_streaming_chm.py --config configs/streaming_chm.yaml --resume runs/streaming_chm/checkpoints/last.pt --device cuda
 python evaluate_streaming_chm.py --checkpoint runs/streaming_chm/checkpoints/best_psnr.pt --split test --device cuda --output runs/streaming_chm/test_metrics.json
 python infer_streaming_chm.py --checkpoint runs/streaming_chm/checkpoints/best_psnr.pt --split test --device cuda --save-preds runs/streaming_chm/infer_preds --output runs/streaming_chm/infer_metrics.json
 ```

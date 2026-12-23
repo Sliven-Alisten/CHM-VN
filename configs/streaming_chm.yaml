@@ -11,48 +11,52 @@ data:
   train_files: []
   val_files: []
   test_files: []
-  # Limit frames / volumes for smoke runs; null means full.
+  # Limits for smoke runs; null means full.
   max_frames: null
   max_train_volumes: null
   max_val_volumes: null
-  # GRO sampling (reuses CineVN's GROMaskFunc)
+  # GRO sampling (CineVN GROMaskFunc port, default R=8)
   acceleration: 8
   mask_seed: 42
-  # Coil sensitivity estimation from the current frame's measured central lines only
+  # Coil sensitivity estimation from current frame's measured central lines only
   calib_lines: 16
   sens_smooth_sigma: 2.0
   sens_eps: 1.0e-6
 
 model:
   num_cascades: 10
-  cg_iterations: 3
+  # Fixed CG regularization lambda=0.1 is a model constant (not learned).
+  cg_iterations: 5
   history_length: 2
   use_chm: true
   input_channels: 1
   output_channels: 1
-  patch_size: 8
+  patch_size: 3
   search_window: 5
-  topk: 5
-  chm_position: bottleneck
-  share_chm_across_cascades: false
-  lambda_init: 0.1
+  topk: 3
+  gate_alpha_init: 0.01
   fft_norm: ortho
   sampling_type: gro
-  chm_heads: 4
-  share_encoder: true
-  use_state_align: true
-  use_fhr: true
-  lambda_eps: 0.0001
-  phase_eps: 1.0e-8
+  # Research ablations (defaults keep the full architecture).
+  use_local_align: true
+  use_temporal_router: true
+  use_gate: true
 
 trainer:
-  epochs: 5
-  lr: 0.001
-  weight_decay: 0.0
+  epochs: 150
+  optimizer: AdamW
+  lr: 3.0e-4
+  min_lr: 1.0e-6
+  weight_decay: 1.0e-4
+  warmup_fraction: 0.05
+  scheduler: cosine
   grad_clip: 1.0
-  normalize_for_loss: true
+  l1_weight: 0.8
+  ssim_weight: 0.2
   lambda_dc: 0.1
   seed: 42
   device: cuda
   output_dir: runs/streaming_chm
   log_every: 1
+  # Optional path to a new-format checkpoint for resume (or use --resume).
+  resume: null

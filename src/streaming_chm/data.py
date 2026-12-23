@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import random
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,7 +14,8 @@ import h5py
 import numpy as np
 import torch
 
-from .fft_sense import estimate_sens_from_kspace, ifft2c
+from .cg import complex_cg, relative_residual
+from .fft_sense import estimate_sens_from_kspace, fft2c, ifft2c, sense_adjoint, sense_forward
 
 
 @dataclass
@@ -280,6 +282,12 @@ def prepare_dataset(
             'seed': manifest.get('seed'),
             'ratios': manifest.get('ratios'),
         }
+        report.setdefault('patient_isolation', {
+            'patient_ids_available': False,
+            'method': 'volume-level 8:1:1 split',
+            'limitation': 'These example filenames provide no verified patient identifiers; splits are disjoint '
+                          'at volume level but cannot guarantee patient-level isolation.',
+        })
         return {'manifest': manifest, 'report': report, 'reused': True}
 
     splits = split_filenames_exact(
@@ -312,6 +320,12 @@ def prepare_dataset(
         'counts': manifest['counts'],
         'total_volumes': len(files),
         'shape_summary': shape_counts,
+        'patient_isolation': {
+            'patient_ids_available': False,
+            'method': 'volume-level 8:1:1 split',
+            'limitation': 'These example filenames provide no verified patient identifiers; splits are disjoint '
+                          'at volume level but cannot guarantee patient-level isolation.',
+        },
         'input_check': {},
     }
     if sample_check:
@@ -464,6 +478,14 @@ def data_check(path: str | Path) -> dict:
         'width': int(sample.kspace.shape[3]),
         'kspace_shape': tuple(sample.kspace.shape),
         'target_shape': tuple(sample.target_mag.shape),
+        'kData_axes': 'B,Z,H,W,C -> loaded [T,C,H,W]',
+        'image_sos_axes': 'B,T,H,W,1 -> target_mag [T,H,W] = abs(image_sos[...,0])',
+        'target_scale': {
+            'max': float(sample.target_mag.max().item()),
+            'min': float(sample.target_mag.min().item()),
+            'mean': float(sample.target_mag.mean().item()),
+            'note': 'GT scale is supervision/evaluation only and never enters model.step',
+        },
     }
     if image_coil is not None:
         coil = torch.from_numpy(np.ascontiguousarray(image_coil.transpose(0, 3, 1, 2))).to(torch.complex64)[0]
@@ -475,3 +497,271 @@ def data_check(path: str | Path) -> dict:
         info['ifft2c_vs_image_coil_rel_err'] = rel_err
         info['rss_vs_image_sos_rel_err'] = rss_err
     return info
+
+
+def acs_coverage(mask: torch.Tensor, calib_lines: int | None = 16) -> dict:
+    """Report actual measured coverage of the central ACS calibration window.
+
+    GRO lines are not automatically added; incomplete ACS coverage is reported
+    so data/sampling issues are visible before training.
+    """
+    m = torch.as_tensor(mask).detach().float().cpu()
+    if m.ndim == 5:
+        m = m.reshape(-1, *m.shape[-3:])
+    elif m.ndim == 3:
+        m = m.unsqueeze(1)
+    elif m.ndim != 4:
+        raise ValueError(f'acs_coverage expects mask [..., 1, H, W] or [..., H, W], got {tuple(mask.shape)}')
+    # [N, C, H, W] -> fraction of measured samples per phase-encode column [N, W]
+    sampled_col_fraction = m.mean(dim=1).mean(dim=1)
+    sampled_line = (sampled_col_fraction > 0).float()
+    width = m.shape[-1]
+    lines_per_frame = sampled_line.sum(dim=-1)
+    if calib_lines is None:
+        calib = width
+        start = 0
+    else:
+        if int(calib_lines) <= 0:
+            raise ValueError(f'calib_lines must be positive or None, got {calib_lines!r}')
+        calib = min(int(calib_lines), width)
+        start = (width - calib) // 2
+    end = start + calib
+    coverage = sampled_line[:, start:end].mean(dim=-1)
+    actual_acc = width / lines_per_frame.clamp_min(1.0)
+    return {
+        'calib_lines_configured': None if calib_lines is None else int(calib_lines),
+        'acs_window': [int(start), int(end)],
+        'acs_window_fraction_of_width': float(calib / width),
+        'coverage_per_frame': [float(v) for v in coverage],
+        'coverage_mean': float(coverage.mean()),
+        'coverage_min': float(coverage.min()),
+        'coverage_max': float(coverage.max()),
+        'complete_frames': int((coverage >= 1.0 - 1e-6).sum()),
+        'total_frames': int(coverage.numel()),
+        'acs_complete': bool((coverage >= 1.0 - 1e-6).all()),
+        'measured_lines_per_frame_mean': float(lines_per_frame.mean()),
+        'actual_acceleration_mean': float(actual_acc.mean()),
+        'actual_acceleration_min': float(actual_acc.min()),
+        'actual_acceleration_max': float(actual_acc.max()),
+        'measured_width_fraction_mean': float((lines_per_frame / width).mean()),
+    }
+
+
+def sensitivity_normalization_stats(sens: torch.Tensor) -> dict:
+    """RSS-normalization diagnostics for coil sensitivity maps [..., C, H, W]."""
+    if not torch.is_tensor(sens):
+        raise TypeError('sens must be a tensor')
+    s = sens.detach().to(torch.complex64 if sens.is_complex() else torch.float32)
+    if s.ndim < 3:
+        raise ValueError(f'sens must be [..., C, H, W], got {tuple(sens.shape)}')
+    rss = s.abs().square().sum(dim=-3).sqrt()
+    finite = bool(torch.isfinite(s.real if s.is_complex() else s).all())
+    rss_cpu = rss.float().cpu()
+    signal = rss_cpu > (0.1 * rss_cpu.amax().clamp_min(1e-12))
+    signal_mean = float(rss_cpu[signal].mean()) if bool(signal.any()) else 0.0
+    return {
+        'all_finite': finite,
+        'rss_min': float(rss_cpu.min()),
+        'rss_max': float(rss_cpu.max()),
+        'rss_mean': float(rss_cpu.mean()),
+        'rss_mean_on_signal': signal_mean,
+        'rss_max_excess_over_one': float((rss_cpu - 1.0).max()),
+        'fraction_rss_gt_one': float((rss_cpu > 1.0 + 1e-4).float().mean()),
+        'note': 'Sensitivities are estimated only from current frame measured ACS lines; no GT/future data.',
+    }
+
+
+def image_residual_stats(pred_mag: torch.Tensor, target_mag: torch.Tensor, eps: float = 1e-12) -> dict:
+    """Direction/scale/error diagnostics between two magnitude tensors."""
+    p = pred_mag.detach().float().cpu()
+    g = target_mag.detach().float().cpu()
+    if p.shape != g.shape:
+        raise ValueError(f'pred_mag shape {tuple(p.shape)} != target_mag {tuple(g.shape)}')
+    diff = p - g
+    p_norm = torch.linalg.vector_norm(p)
+    g_norm = torch.linalg.vector_norm(g)
+    return {
+        'rel_l2': float(torch.linalg.vector_norm(diff) / (g_norm + eps)),
+        'cosine_similarity': float((p * g).sum() / (p_norm * g_norm + eps)),
+        'least_squares_target_over_pred': float((p * g).sum() / (p.square().sum() + eps)),
+        'max_abs_error': float(diff.abs().max()) if diff.numel() else 0.0,
+        'pred_mean': float(p.mean()) if p.numel() else 0.0,
+        'target_mean': float(g.mean()) if g.numel() else 0.0,
+    }
+
+
+def full_sampling_reconstructions(sample: VolumeSample, sens: torch.Tensor | None = None, fft_norm: str = 'ortho'):
+    """Offline full-sampling references: Full RSS and (optional) Full SENSE."""
+    kspace = sample.kspace.to(device=sens.device if sens is not None else sample.kspace.device)
+    reco_coil = ifft2c(kspace, norm=fft_norm)  # [T, C, H, W]
+    full_rss = torch.sqrt(reco_coil.abs().square().sum(dim=-3))  # [T, H, W]
+    full_sense = None
+    if sens is not None:
+        full_sense = (reco_coil * sens.conj()).sum(dim=-3).abs()  # [T, H, W]
+    return full_rss, full_sense
+
+
+def full_sampling_diagnostics(sample: VolumeSample, sens: torch.Tensor, fft_norm: str = 'ortho') -> dict:
+    """Full-sampling diagnostics strictly isolated from model inputs."""
+    full_rss, full_sense = full_sampling_reconstructions(sample, sens=sens, fft_norm=fft_norm)
+    target = sample.target_mag.to(device=full_rss.device)
+    return {
+        'full_rss_vs_gt': image_residual_stats(full_rss, target),
+        'full_sense_vs_gt': image_residual_stats(full_sense, target),
+        'full_sampling_reference_only': True,
+        'isolated_from_model_input': True,
+        'note': 'Full k-space is used only for offline diagnostics; model.step never receives it.',
+    }
+
+
+def fft_roundtrip_error(x: torch.Tensor, fft_norm: str = 'ortho', eps: float = 1e-12) -> float:
+    """Relative FFT/IFFT roundtrip error."""
+    y = ifft2c(fft2c(x, norm=fft_norm), norm=fft_norm)
+    return float(torch.linalg.vector_norm(y - x) / (torch.linalg.vector_norm(x) + eps))
+
+
+def sense_adjoint_relative_error(
+        x: torch.Tensor,
+        y: torch.Tensor,
+        sens: torch.Tensor,
+        mask: torch.Tensor,
+        fft_norm: str = 'ortho',
+) -> float:
+    """Relative error of <A x, y> = <x, A^H y>."""
+    ax = sense_forward(x, sens, mask, norm=fft_norm)
+    ahy = sense_adjoint(y, sens, mask, norm=fft_norm)
+    lhs = (ax.conj() * y).real.sum()
+    rhs = (x.conj() * ahy).real.sum()
+    denom = torch.maximum(lhs.abs(), rhs.abs()).clamp_min(1e-12)
+    return float((lhs - rhs).abs() / denom)
+
+
+def _flatten_measurement(y_meas: torch.Tensor, mask: torch.Tensor, sens: torch.Tensor):
+    if not torch.is_complex(y_meas) or y_meas.ndim < 3:
+        raise ValueError(f'y_meas must be complex [..., C, H, W], got {tuple(y_meas.shape)}')
+    if sens.shape != y_meas.shape:
+        raise ValueError('sens must match y_meas shape')
+    lead = y_meas.shape[:-3]
+    n = int(math.prod(lead)) if lead else 1
+    h, w = y_meas.shape[-2:]
+    yf = y_meas.reshape(n, y_meas.shape[-3], h, w)
+    sensf = sens.reshape(n, y_meas.shape[-3], h, w)
+    if mask.ndim == y_meas.ndim - 1 and mask.shape[-2:] == (h, w):
+        mask = mask.unsqueeze(-3)
+    if mask.ndim != y_meas.ndim or mask.shape[-2:] != (h, w):
+        raise ValueError(f'mask shape {tuple(mask.shape)} incompatible with y_meas {tuple(y_meas.shape)}')
+    mf = mask.reshape(n, mask.shape[-3], h, w).to(device=y_meas.device, dtype=y_meas.real.dtype)
+    return yf, mf, sensf, lead
+
+
+def zero_filled_reconstruction(
+        y_meas: torch.Tensor,
+        mask: torch.Tensor,
+        sens: torch.Tensor,
+        fft_norm: str = 'ortho',
+) -> torch.Tensor:
+    """Zero-filled SENSE adjoint reconstruction A^H y in physical scale."""
+    yf, mf, sensf, lead = _flatten_measurement(y_meas, mask, sens)
+    out = sense_adjoint(yf, sensf, mf, norm=fft_norm)
+    return out.reshape(*lead, y_meas.shape[-2], y_meas.shape[-1])
+
+
+def cg_diagnostic(
+        y_meas: torch.Tensor,
+        mask: torch.Tensor,
+        sens: torch.Tensor,
+        z: torch.Tensor | None = None,
+        cg_iterations: int = 5,
+        cg_lambda: float = 0.1,
+        fft_norm: str = 'ortho',
+        eps: float = 1e-12,
+) -> dict:
+    """Fixed-lambda CG linear-system residual vs measurement residual."""
+    yf, mf, sensf, lead = _flatten_measurement(y_meas, mask, sens)
+    if yf.dtype != torch.complex64:
+        yf = yf.to(torch.complex64)
+    if sensf.dtype != torch.complex64:
+        sensf = sensf.to(torch.complex64)
+    ahy = sense_adjoint(yf, sensf, mf, norm=fft_norm)
+    if z is None:
+        zf = ahy
+    else:
+        if z.shape[:-2] != y_meas.shape[:-3] or z.shape[-2:] != y_meas.shape[-2:]:
+            raise ValueError(f'z shape {tuple(z.shape)} incompatible with y_meas {tuple(y_meas.shape)}')
+        zf = z.reshape(yf.shape[0], y_meas.shape[-2], y_meas.shape[-1]).to(device=y_meas.device)
+        if zf.dtype != torch.complex64:
+            zf = zf.to(torch.complex64)
+
+    def op(v: torch.Tensor) -> torch.Tensor:
+        return sense_adjoint(sense_forward(v, sensf, mf, norm=fft_norm), sensf, mf, norm=fft_norm) + cg_lambda * v
+
+    rhs = ahy + cg_lambda * zf
+    x = complex_cg(op, rhs=rhs, x0=zf, steps=int(cg_iterations))
+    lin = relative_residual(op, x, rhs, eps=eps)
+    ax = sense_forward(x, sensf, mf, norm=fft_norm)
+    diff_sq = (ax - yf).abs().pow(2).sum(dim=(-3, -2, -1))
+    y_sq = yf.abs().pow(2).sum(dim=(-3, -2, -1))
+    return {
+        'lambda': float(cg_lambda),
+        'steps': int(cg_iterations),
+        'linear_system_relative_residual_mean': float(lin.mean()),
+        'linear_system_relative_residual_max': float(lin.max()),
+        'measurement_relative_residual_l2_mean': float((diff_sq.sqrt() / (y_sq.sqrt() + eps)).mean()),
+        'measurement_relative_residual_energy_ratio': float(diff_sq.sum() / (y_sq.sum() + eps)),
+        'all_finite': bool(torch.isfinite(x).all()),
+    }
+
+
+def no_learning_cg_reconstruct(
+        y_meas: torch.Tensor,
+        mask: torch.Tensor,
+        sens: torch.Tensor,
+        num_cascades: int = 10,
+        cg_iterations: int = 5,
+        cg_lambda: float = 0.1,
+        fft_norm: str = 'ortho',
+        phase_eps: float = 1e-8,
+        eps: float = 1e-12,
+) -> tuple[torch.Tensor, dict]:
+    """Learning-free baseline: unrolled fixed-lambda CG with no learned residual."""
+    if int(num_cascades) < 0 or int(cg_iterations) < 0 or int(cg_iterations) > 5:
+        raise ValueError('num_cascades/cg_iterations out of supported range (0..5 per cascade)')
+    yf, mf, sensf, lead = _flatten_measurement(y_meas, mask, sens)
+    if yf.dtype != torch.complex64:
+        yf = yf.to(torch.complex64)
+    if sensf.dtype != torch.complex64:
+        sensf = sensf.to(torch.complex64)
+
+    def op(v: torch.Tensor) -> torch.Tensor:
+        return sense_adjoint(sense_forward(v, sensf, mf, norm=fft_norm), sensf, mf, norm=fft_norm) + cg_lambda * v
+
+    ahy = sense_adjoint(yf, sensf, mf, norm=fft_norm)
+    x = ahy
+    last_rhs = ahy
+    last_z = ahy
+    for _ in range(int(num_cascades)):
+        mag = x.abs()
+        z = mag * x / (mag + phase_eps)
+        rhs = ahy + cg_lambda * z
+        x = complex_cg(op, rhs=rhs, x0=z, steps=int(cg_iterations))
+        last_rhs = rhs
+        last_z = z
+    if int(num_cascades) > 0:
+        lin = relative_residual(op, x, last_rhs, eps=eps)
+    else:
+        lin = torch.zeros(x.shape[0], device=x.device, dtype=torch.float32)
+    ax = sense_forward(x, sensf, mf, norm=fft_norm)
+    diff_sq = (ax - yf).abs().pow(2).sum(dim=(-3, -2, -1))
+    y_sq = yf.abs().pow(2).sum(dim=(-3, -2, -1))
+    info = {
+        'num_cascades': int(num_cascades),
+        'cg_iterations': int(cg_iterations),
+        'total_cg_steps': int(num_cascades) * int(cg_iterations),
+        'lambda': float(cg_lambda),
+        'linear_system_relative_residual_mean': float(lin.mean()),
+        'measurement_relative_residual_l2_mean': float((diff_sq.sqrt() / (y_sq.sqrt() + eps)).mean()),
+        'measurement_relative_residual_energy_ratio': float(diff_sq.sum() / (y_sq.sum() + eps)),
+        'all_finite': bool(torch.isfinite(x).all()),
+    }
+    out = x.reshape(*lead, y_meas.shape[-2], y_meas.shape[-1])
+    return out, info

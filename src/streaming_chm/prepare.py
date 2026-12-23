@@ -13,16 +13,14 @@ from .data import (
 )
 
 
-def prepare_volume(path: Path | str, cfg: dict, device: torch.device, epoch: int | None = None):
-    """Load a volume, generate GRO mask, mask k-space and estimate sensitivities.
+def prepare_tensors(sample, cfg: dict, device: torch.device, epoch: int | None = None):
+    """Turn a loaded volume into model inputs with B=1 batch dimension.
 
-    Returns:
-        (volume_id, y, mask, sens, target) with batch dimension B=1:
-        y/sens [1,T,C,H,W], mask [1,T,1,H,W], target [1,T,H,W].
-        Note: this is offline per-volume preparation; model.step still consumes one frame at a time.
+    Only the current frame's measured data (GRO mask * k-space) and coil
+    sensitivities estimated from that same measured frame are produced; the
+    GT target is returned separately and never fed to model.step.
     """
     data_cfg = cfg['data']
-    sample = load_volume(path, max_frames=data_cfg.get('max_frames'))
     t, _, h, w = sample.kspace.shape
     seed = mask_seed_for_volume(int(data_cfg.get('mask_seed', 42)), sample.volume_id, epoch=epoch)
     mask = generate_gro_mask(
@@ -38,6 +36,18 @@ def prepare_volume(path: Path | str, cfg: dict, device: torch.device, epoch: int
         smooth_sigma=float(data_cfg.get('sens_smooth_sigma', 2.0)),
         sens_eps=float(data_cfg.get('sens_eps', 1e-6)),
     )
+    return y, mask, sens, target
+
+
+def prepare_volume(path: Path | str, cfg: dict, device: torch.device, epoch: int | None = None):
+    """Load a volume, generate GRO mask, mask k-space and estimate sensitivities.
+
+    Returns:
+        (volume_id, y, mask, sens, target) with batch dimension B=1:
+        y/sens [1,T,C,H,W], mask [1,T,1,H,W], target [1,T,H,W].
+    """
+    sample = load_volume(path, max_frames=cfg['data'].get('max_frames'))
+    y, mask, sens, target = prepare_tensors(sample, cfg, device, epoch=epoch)
     return sample.volume_id, y, mask, sens, target
 
 
@@ -75,6 +85,7 @@ def run_prepare(cfg: dict, manifest: str | None = None, force: bool = False, no_
         'total_volumes': result['report'].get('total_volumes'),
         'shape_summary': result['report'].get('shape_summary'),
         'input_check': result['report'].get('input_check'),
+        'patient_isolation': result['report'].get('patient_isolation'),
     }
     print('[prepare]', json.dumps(summary, indent=2, ensure_ascii=False), flush=True)
     return 0

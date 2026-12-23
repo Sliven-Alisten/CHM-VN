@@ -1,4 +1,9 @@
-"""Data and single-frame model sanity check."""
+"""Data, physics and single-frame model sanity check.
+
+Reports are strictly diagnostics: full-sampling references (Full RSS / Full
+SENSE) and learning-free baselines are computed offline and never passed into
+the model input path.
+"""
 
 from __future__ import annotations
 
@@ -9,45 +14,159 @@ from pathlib import Path
 import torch
 
 from .config import build_model, resolve_data_root, resolve_path, select_device
-from .data import data_check, discover_h5_files
-from .prepare import prepare_volume
+from .data import (
+    acs_coverage, cg_diagnostic, data_check, discover_h5_files, fft_roundtrip_error,
+    full_sampling_diagnostics, load_volume, no_learning_cg_reconstruct,
+    sense_adjoint_relative_error, sensitivity_normalization_stats, zero_filled_reconstruction,
+)
+from .losses import kspace_residual_terms, magnitude_l1_loss
+from .metrics import summarize_metrics
+from .prepare import prepare_tensors
+
+
+def _complex_probe(shape, device, seed: int = 0) -> torch.Tensor:
+    g = torch.Generator(device=device).manual_seed(seed)
+    re = torch.randn(shape, generator=g, device=device)
+    im = torch.randn(shape, generator=g, device=device)
+    return torch.complex(re, im).to(torch.complex64)
+
+
+def _baseline_report(pred_complex: torch.Tensor, y, mask, sens, target, fft_norm: str) -> dict:
+    pred = pred_complex.unsqueeze(0) if pred_complex.ndim == 3 else pred_complex
+    yb = y.unsqueeze(0) if y.ndim == 4 else y
+    mb = mask.unsqueeze(0) if mask.ndim == 4 else mask
+    sb = sens.unsqueeze(0) if sens.ndim == 4 else sens
+    tb = target.unsqueeze(0) if target.ndim == 3 else target
+    metrics = summarize_metrics(pred, tb)
+    ratio, _, _ = kspace_residual_terms(pred, yb, mb, sb, fft_norm=fft_norm)
+    norm_l1 = float(magnitude_l1_loss(pred, tb).item())
+    return {
+        **metrics,
+        'mag_l1_norm': norm_l1,
+        'kspace_residual': float(ratio.item()),
+    }
 
 
 def run_check(cfg: dict, file: str | None = None) -> int:
-    """Print data consistency checks and run one frame through the model."""
+    """Print data/physics diagnostics and run one frame through the model."""
     files = [resolve_path(file)] if file else discover_h5_files(resolve_data_root(cfg))
     path: Path = files[0]
+    device = select_device(cfg['trainer'].get('device', 'cuda'))
+    fft_norm = cfg['model']['fft_norm']
+
     info = data_check(path)
     print('[data_check]', json.dumps(info, indent=2, ensure_ascii=False), flush=True)
 
-    device = select_device(cfg['trainer'].get('device', 'cuda'))
+    sample = load_volume(path, max_frames=cfg['data'].get('max_frames'))
+    y, mask, sens, target = prepare_tensors(sample, cfg, device, epoch=None)
+    y_t, mask_t, sens_t, target_t = y[0], mask[0], sens[0], target[0]
+    if device.type == 'cuda':
+        torch.cuda.synchronize(device)
+
     model = build_model(cfg).to(device)
     model.eval()
     param_count = sum(p.numel() for p in model.parameters())
-    lambdas = [float(v.detach().cpu()) for v in model.dc_weights()]
-    volume_id, y, mask, sens, target = prepare_volume(path, cfg, device, epoch=None)
-    if device.type == 'cuda':
-        torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    with torch.no_grad():
-        x, state = model.step(y[:, 0], mask[:, 0], sens[:, 0], state=None, frame_id=0, valid=True, sequence_id=0)
-    if device.type == 'cuda':
-        torch.cuda.synchronize()
-    dt = time.perf_counter() - t0
+    gates = [float(chm.alpha.detach().cpu()) for chm in model.chms] if model.chms is not None else []
+
+    with torch.inference_mode():
+        # Warm-up is not needed for correctness here; time one full frame step.
+        if device.type == 'cuda':
+            torch.cuda.synchronize(device)
+        t0 = time.perf_counter()
+        x, state = model.step(
+            y[:, 0], mask[:, 0], sens[:, 0], state=None, frame_id=0, valid=True, sequence_id=0,
+        )
+        if device.type == 'cuda':
+            torch.cuda.synchronize(device)
+        dt = time.perf_counter() - t0
+        frame_output = x.detach()
+        state_len = len(state)
+
+    # --- Offline physics / baseline diagnostics (isolated from model inputs) ---
+    calib_lines = cfg['data'].get('calib_lines', 16)
+    acs = acs_coverage(mask_t, calib_lines=calib_lines)
+    sens_stats = sensitivity_normalization_stats(sens_t)
+
+    height, width = sample.kspace.shape[-2:]
+    probe = _complex_probe((1, 2, height, width), device, seed=0)
+    fft_err = fft_roundtrip_error(probe, fft_norm=fft_norm)
+    x_probe = _complex_probe((y_t.shape[0], height, width), device, seed=1)
+    y_probe = _complex_probe(tuple(y_t.shape), device, seed=2)
+    adj_err = sense_adjoint_relative_error(
+        x_probe, y_probe, sens_t.to(device), mask_t.to(device), fft_norm=fft_norm,
+    )
+
+    with torch.inference_mode():
+        cg_diag = cg_diagnostic(
+            y_t, mask_t, sens_t,
+            cg_iterations=cfg['model']['cg_iterations'],
+            cg_lambda=model.cg_lambda,
+            fft_norm=fft_norm,
+        )
+        full_diag = full_sampling_diagnostics(sample, sens=sens_t, fft_norm=fft_norm)
+        zf = zero_filled_reconstruction(y_t, mask_t, sens_t, fft_norm=fft_norm)
+        zf_report = _baseline_report(zf, y_t, mask_t, sens_t, target_t, fft_norm)
+        nlc, nlc_info = no_learning_cg_reconstruct(
+            y_t, mask_t, sens_t,
+            num_cascades=cfg['model']['num_cascades'],
+            cg_iterations=cfg['model']['cg_iterations'],
+            cg_lambda=model.cg_lambda,
+            fft_norm=fft_norm,
+        )
+        nlc_report = _baseline_report(nlc, y_t, mask_t, sens_t, target_t, fft_norm)
+        nlc_report['cg'] = nlc_info
+
+    diagnostics = {
+        'device': str(device),
+        'fft_norm': fft_norm,
+        'fft_roundtrip_rel_err': fft_err,
+        'sense_adjoint_rel_err': adj_err,
+        'acs_coverage': acs,
+        'sensitivity_normalization': sens_stats,
+        'cg_fixed_lambda': cg_diag,
+        'zero_filled': zf_report,
+        'no_learning_cg': nlc_report,
+        'full_sampling_offline_diagnostics': full_diag,
+        'diagnostic_isolation': {
+            'full_rss_full_sense_isolated_from_model_input': True,
+            'note': 'Full k-space is only used offline in this check; model.step receives masked measured data '
+                    'and sensitivities estimated from current measured ACS lines only.',
+        },
+        'patient_isolation': {
+            'patient_ids_available': False,
+            'method': 'volume-level 8:1:1 split manifest',
+            'limitation': 'These example filenames provide no verified patient identifiers; splits are disjoint '
+                          'at volume level but cannot guarantee patient-level isolation.',
+        },
+    }
+    print('[diagnostics]', json.dumps(diagnostics, indent=2, ensure_ascii=False), flush=True)
+
     check = {
         'device': str(device),
         'param_count': int(param_count),
-        'lambda_k': lambdas,
-        'volume_id': volume_id,
+        'num_cascades': model.num_cascades,
+        'cg_iterations': model.cg_iterations,
+        'cg_lambda': model.cg_lambda,
+        'history_length': model.history_length,
+        'use_chm': model.use_chm,
+        'patch_size': model.patch_size,
+        'search_window': model.search_window,
+        'topk': model.topk,
+        'bottleneck_channels': model.BOTTLENECK_CHANNELS,
+        'input_channels': model.input_channels,
+        'output_channels': model.output_channels,
+        'gate_alpha': gates,
+        'fft_norm': model.fft_norm,
+        'volume_id': sample.volume_id,
         'y_shape': list(y.shape),
         'mask_shape': list(mask.shape),
-        'frame_output_shape': list(x.shape),
-        'frame_output_finite': bool(torch.isfinite(x).all().item()),
-        'history_len_after_frame0': len(state),
+        'sens_shape': list(sens.shape),
+        'frame_output_shape': list(frame_output.shape),
+        'frame_output_finite': bool(torch.isfinite(frame_output).all().item()),
+        'history_len_after_frame0': int(state_len),
         'frame0_ms': round(dt * 1000.0, 2),
-        'gro_lines_per_frame': float(mask[0, 0].sum().item() / mask.shape[-2]),
-        'sampling_type': cfg['model'].get('sampling_type', 'gro'),
-        'fft_norm': model.fft_norm,
+        'sampling_type': cfg['model']['sampling_type'],
+        'dtype_precision': 'float32/complex64',
     }
     print('[model_check]', json.dumps(check, indent=2, ensure_ascii=False), flush=True)
     return 0

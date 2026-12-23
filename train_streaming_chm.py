@@ -30,6 +30,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--epochs', type=int, default=None, help='Shortcut for --set trainer.epochs=...')
     parser.add_argument('--lr', type=float, default=None, help='Shortcut for --set trainer.lr=...')
     parser.add_argument('--lambda-dc', type=float, default=None, help='Shortcut for --set trainer.lambda_dc=...')
+    parser.add_argument('--resume', type=str, default=None, help='Resume from a new-format checkpoint (.pt)')
     return parser
 
 
@@ -48,6 +49,8 @@ def main(argv: list[str] | None = None) -> int:
         overrides.append(f'trainer.lr={args.lr}')
     if args.lambda_dc is not None:
         overrides.append(f'trainer.lambda_dc={args.lambda_dc}')
+    if args.resume is not None:
+        overrides.append(f'trainer.resume={args.resume}')
     cfg = load_config(args.config, overrides)
     return run_train(cfg)
 
