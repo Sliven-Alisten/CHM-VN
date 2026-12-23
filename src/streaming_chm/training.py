@@ -13,13 +13,20 @@ import yaml
 
 from .config import build_model, resolve_path, resolve_split, select_device, set_seed
 from .history import StreamingState
-from .losses import kspace_residual_terms, magnitude_l1_loss, per_frame_magnitude_l1
+from .losses import magnitude_l1_loss, streaming_chm_loss
 from .metrics import summarize_metrics
 from .model import StreamingCHM
 from .prepare import prepare_volume
 
 
-def _validate(model: StreamingCHM, paths: list[Path], cfg: dict, device: torch.device) -> dict[str, float]:
+def _validate(
+        model: StreamingCHM,
+        paths: list[Path],
+        cfg: dict,
+        device: torch.device,
+        normalize_loss: bool = True,
+        lambda_dc: float = 0.1,
+) -> dict[str, float]:
     model.eval()
     sums: dict[str, float] = {}
     total_frames = 0
@@ -29,12 +36,19 @@ def _validate(model: StreamingCHM, paths: list[Path], cfg: dict, device: torch.d
             t = y.shape[1]
             x_pred = model.forward_sequence(y, mask, sens, sequence_id=vi)
             metrics = summarize_metrics(x_pred, target)
-            ratio, _, _ = kspace_residual_terms(x_pred, y, mask, sens, fft_norm=model.fft_norm)
+            loss_parts = streaming_chm_loss(
+                x_pred, target, y, mask, sens,
+                normalize_for_loss=normalize_loss,
+                lambda_dc=lambda_dc,
+                fft_norm=model.fft_norm,
+            )
             norm_l1 = float(magnitude_l1_loss(x_pred, target, normalize=True).item())
             for k, v in metrics.items():
                 sums[k] = sums.get(k, 0.0) + float(v) * t
-            sums['kspace_residual'] = sums.get('kspace_residual', 0.0) + float(ratio) * t
+            sums['kspace_residual'] = sums.get('kspace_residual', 0.0) + float(loss_parts['dc_loss'].item()) * t
             sums['mag_l1_norm'] = sums.get('mag_l1_norm', 0.0) + norm_l1 * t
+            for k in ('mag_loss', 'dc_loss', 'weighted_dc_loss', 'total_loss'):
+                sums[k] = sums.get(k, 0.0) + float(loss_parts[k].item()) * t
             total_frames += t
     return {k: v / max(total_frames, 1) for k, v in sums.items()}
 
@@ -75,6 +89,7 @@ def run_train(cfg: dict) -> int:
     )
     grad_clip = trainer_cfg.get('grad_clip')
     normalize_loss = bool(trainer_cfg.get('normalize_for_loss', True))
+    lambda_dc = float(trainer_cfg.get('lambda_dc', 0.1))
     epochs = int(trainer_cfg.get('epochs', 1))
     log_every = max(1, int(trainer_cfg.get('log_every', 1)))
     best_val_l1 = math.inf
@@ -83,8 +98,10 @@ def run_train(cfg: dict) -> int:
         model.train()
         order = list(train_paths)
         random.Random(seed + epoch).shuffle(order)
-        l1_sum = 0.0
-        res_sum = 0.0
+        mag_loss_sum = 0.0
+        dc_loss_sum = 0.0
+        weighted_dc_sum = 0.0
+        total_loss_sum = 0.0
         frame_count = 0
         t_epoch = time.perf_counter()
         for vi, path in enumerate(order):
@@ -92,24 +109,33 @@ def run_train(cfg: dict) -> int:
             t = y.shape[1]
             state = StreamingState(capacity=model.history_length, sequence_id=0)
             optimizer.zero_grad(set_to_none=True)
-            vol_l1 = 0.0
-            vol_res = 0.0
+            vol_mag_loss = 0.0
+            vol_dc_loss = 0.0
+            vol_weighted_dc = 0.0
+            vol_total_loss = 0.0
             for ti in range(t):
                 x_t, state = model.step(
                     y[:, ti], mask[:, ti], sens[:, ti], state=state, frame_id=ti, valid=True, sequence_id=0,
                 )
-                per_frame = per_frame_magnitude_l1(x_t, target[:, ti], normalize=normalize_loss).mean()
-                (per_frame / float(t)).backward()
-                with torch.no_grad():
-                    ratio, _, _ = kspace_residual_terms(
-                        x_t.detach(), y[:, ti], mask[:, ti], sens[:, ti], fft_norm=model.fft_norm,
-                    )
-                val_l1 = float(per_frame.detach().item())
-                val_res = float(ratio.item())
-                vol_l1 += val_l1
-                vol_res += val_res
-                l1_sum += val_l1
-                res_sum += val_res
+                loss_parts = streaming_chm_loss(
+                    x_t, target[:, ti], y[:, ti], mask[:, ti], sens[:, ti],
+                    normalize_for_loss=normalize_loss,
+                    lambda_dc=lambda_dc,
+                    fft_norm=model.fft_norm,
+                )
+                (loss_parts['total_loss'] / float(t)).backward()
+                val_mag = float(loss_parts['mag_loss'].detach().item())
+                val_dc = float(loss_parts['dc_loss'].detach().item())
+                val_weighted_dc = float(loss_parts['weighted_dc_loss'].detach().item())
+                val_total = float(loss_parts['total_loss'].detach().item())
+                vol_mag_loss += val_mag
+                vol_dc_loss += val_dc
+                vol_weighted_dc += val_weighted_dc
+                vol_total_loss += val_total
+                mag_loss_sum += val_mag
+                dc_loss_sum += val_dc
+                weighted_dc_sum += val_weighted_dc
+                total_loss_sum += val_total
                 frame_count += 1
 
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), float(grad_clip)) if grad_clip else \
@@ -120,20 +146,27 @@ def run_train(cfg: dict) -> int:
             if (vi + 1) % log_every == 0:
                 print(
                     f'[train] epoch={epoch + 1}/{epochs} vol={volume_id} frames={t} '
-                    f'mag_l1={vol_l1 / t:.5f} kspace_res={vol_res / t:.5e}',
+                    f'mag_loss={vol_mag_loss / t:.5f} dc_loss={vol_dc_loss / t:.5e} '
+                    f'weighted_dc_loss={vol_weighted_dc / t:.5e} total_loss={vol_total_loss / t:.5f}',
                     flush=True,
                 )
 
         train_metrics = {
             'epoch': epoch + 1,
-            'train_mag_l1': l1_sum / max(frame_count, 1),
-            'train_kspace_residual': res_sum / max(frame_count, 1),
+            'train_mag_l1': mag_loss_sum / max(frame_count, 1),
+            'train_kspace_residual': dc_loss_sum / max(frame_count, 1),
+            'train_mag_loss': mag_loss_sum / max(frame_count, 1),
+            'train_dc_loss': dc_loss_sum / max(frame_count, 1),
+            'train_weighted_dc_loss': weighted_dc_sum / max(frame_count, 1),
+            'train_total_loss': total_loss_sum / max(frame_count, 1),
             'train_frames': frame_count,
             'epoch_seconds': round(time.perf_counter() - t_epoch, 2),
             'lambda_k': [float(w.detach().cpu()) for w in model.dc_weights()],
         }
 
-        val_metrics = _validate(model, val_paths, cfg, device) if val_paths else {}
+        val_metrics = _validate(
+            model, val_paths, cfg, device, normalize_loss=normalize_loss, lambda_dc=lambda_dc,
+        ) if val_paths else {}
         record = {**train_metrics, **{f'val_{k}': v for k, v in val_metrics.items()}}
         print('[epoch]', json.dumps(record, ensure_ascii=False), flush=True)
         with open(log_path, 'a', encoding='utf-8') as f:

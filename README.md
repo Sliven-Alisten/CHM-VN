@@ -214,7 +214,7 @@ $`\lambda_k`$ 较大时，第二项权重更高，CG 解会更接近历史增强
  u^{(0)}=z_t^k.
 ```
 
-在有限迭代次数下，这种初始化更符合该子问题的参考点定义。CG 输出的近似解作为 $`x_t^{k+1}`$。首版默认每个 Cascade 执行 `J=3` 次 CG 迭代。除第 7.3 节定义的最终输出 k-space 残差监控外，还可以记录 CG 迭代内部的线性系统相对残差；二者应区分命名。
+在有限迭代次数下，这种初始化更符合该子问题的参考点定义。CG 输出的近似解作为 $`x_t^{k+1}`$。首版默认每个 Cascade 执行 `J=3` 次 CG 迭代。除第 7.3 节定义的最终输出归一化 k-space 残差（同时作为训练 DC Loss）外，还可以记录 CG 迭代内部的线性系统相对残差；二者应区分命名。
 
 复数 CG 需要注意以下实现细节：
 
@@ -556,7 +556,7 @@ CineVN 原项目的预处理示例包含 `--mask_types gro`，并通过 `--accel
 target_mag = abs(image_sos[..., 0])
 ```
 
-`image_coil` 可用于离线检查重建方向、尺度和配准情况，也可通过线圈 RSS 与 `image_sos` 进行一致性核验，但不得作为模型输入或历史缓存来源。训练、验证和测试时，所有参考图像仅用于计算幅度 L1 或评价指标；k-space 残差由模型输出和当前欠采样测量直接计算。
+`image_coil` 可用于离线检查重建方向、尺度和配准情况，也可通过线圈 RSS 与 `image_sos` 进行一致性核验，但不得作为模型输入或历史缓存来源。训练、验证和测试时，所有参考图像仅用于计算幅度 L1 或幅度域评价指标；归一化 k-space DC Loss 与残差由模型复数输出和当前欠采样测量直接计算。
 
 ---
 
@@ -587,9 +587,9 @@ target_mag = abs(image_sos[..., 0])
 
 实际实现中使用有限步复数 CG 近似求解，并将解作为下一 Cascade 的输入。$`\lambda_k`$ 控制测量约束与网络先验之间的平衡，按 Cascade 独立学习并通过 Softplus 保证为正。
 
-### 7.2 默认监督损失：幅度 L1
+### 7.2 默认训练损失：归一化幅度 L1 + k-space DC Loss
 
-当前 U-Net 只输出单通道幅度修正量，因此首版训练继续使用最终复数重建结果的幅度与全采样幅度标签之间的 L1 监督损失。设最终 Cascade 输出为 $`x_t^K`$，全采样幅度标签为 $`m_t^{GT}`$，有效帧集合为 $`\Omega`$：
+当前 U-Net 只输出单通道幅度修正量，因此训练保留最终复数重建结果的幅度与全采样幅度标签之间的 L1 监督损失。设最终 Cascade 输出为 $`x_t^K`$，全采样幅度标签为 $`m_t^{GT}`$，有效帧集合为 $`\Omega`$：
 
 ```math
 \mathcal L_{\mathrm{mag}}=
@@ -598,15 +598,19 @@ target_mag = abs(image_sos[..., 0])
 \left||x_t^K(h,w)|-m_t^{GT}(h,w)\right|.
 ```
 
-首版默认训练监督目标为：
+在幅度监督之外，训练同时显式加入归一化 k-space 数据一致性（DC）损失，复用第 7.3 节定义的归一化残差 $`\mathcal R_{\mathrm{k}}`$：
 
 ```math
-\mathcal L_{\mathrm{train}}=\mathcal L_{\mathrm{mag}}.
+\mathcal L_{\mathrm{train}}
+=\mathcal L_{\mathrm{mag}}
++\lambda_{\mathrm{dc}}\,\mathcal R_{\mathrm{k}}.
 ```
 
-其中 $`\Omega`$ 只包含有效帧，padding 出来的无效帧不参与损失。预测和标签必须采用相同的归一化尺度。标签使用全采样 `image_sos` 的幅度，不将 `image_sos` 或 `image_coil` 输入模型，也不写入历史队列。
+其中 $`\lambda_{\mathrm{dc}}`$ 是训练超参数 `trainer.lambda_dc`，默认值为 `0.1`，可通过 YAML 配置或命令行 `--set trainer.lambda_dc=...` / `--lambda-dc` 调整。DC 项直接使用未经幅值归一化的复数预测图像 $`x_t^K`$，在 `y_meas` 的物理尺度和相同的 FFT 归一化方式（`fft_norm`）下计算，并参与反向传播；$`A_t`$ 中的掩码保证该项只约束实际采集到的 k-space 位置。
 
-### 7.3 默认物理一致性监控：归一化 k-space 残差
+其中 $`\Omega`$ 只包含有效帧，padding 出来的无效帧不参与幅度损失和 DC 损失。预测和标签必须采用相同的归一化尺度。标签使用全采样 `image_sos` 的幅度，不将 `image_sos` 或 `image_coil` 输入模型，也不写入历史队列。
+
+### 7.3 归一化 k-space 残差与 DC Loss
 
 训练和验证阶段默认同时计算并记录最终输出的归一化 k-space 测量残差：
 
@@ -617,15 +621,15 @@ target_mag = abs(image_sos[..., 0])
 {\displaystyle\sum_{t\in\Omega}\left\|y_t\right\|_2^2+\epsilon}.
 ```
 
-这里的 $`A_t`$ 已包含当前帧的 GRO 欠采样掩码，因此残差只在实际采集到的 k-space 位置上计算。日志分别记录 `mag_l1` 与 `kspace_residual`；前者是默认监督损失，后者是默认监控指标。若需要观察每个 Cascade 的收敛情况，也可额外记录 $`x_t^k`$ 对应的残差曲线。
+这里的 $`A_t`$ 已包含当前帧的 GRO 欠采样掩码，因此残差只在实际采集到的 k-space 位置上计算。实现上复用 `kspace_residual_terms()` 同时得到该归一化残差，并保留 `valid_mask` 机制以排除无效帧。训练中该残差以 $`\mathcal L_{\mathrm{dc}}=\mathcal R_{\mathrm{k}}`$ 作为可反向传播的 DC Loss，与幅度 L1 按 $`\lambda_{\mathrm{dc}}`$ 加权求和；训练和验证日志分别记录 `mag_loss`、`dc_loss`、`weighted_dc_loss`（即 $`\lambda_{\mathrm{dc}}\cdot\mathcal L_{\mathrm{dc}}`$）和 `total_loss`，并保留原有 `mag_l1`、`kspace_residual` 等指标。若需要观察每个 Cascade 的收敛情况，也可额外记录 $`x_t^k`$ 对应的残差曲线。
 
 ### 7.4 与 CineVN 训练损失的关系
 
-CineVN 原论文的 CG 模块采用数据一致性项与当前网络估计的正则化项构成的最小二乘目标；其端到端训练则使用幅度域 SSIM-loss 与复数域 $`\perp`$-loss，并通过可学习权重进行平衡。两者不是同一层次的目标。本项目沿用 CineVN 的 CG 数据一致性/网络先验思路，同时根据当前单通道幅度输出设计，首版保留幅度 L1 监督。
+CineVN 原论文的 CG 模块采用数据一致性项与当前网络估计的正则化项构成的最小二乘目标；其端到端训练则使用幅度域 SSIM-loss 与复数域 $`\perp`$-loss，并通过可学习权重进行平衡。两者不是同一层次的目标。本项目沿用 CineVN 的 CG 数据一致性/网络先验思路，同时根据当前单通道幅度输出设计，在归一化幅度 L1 监督的基础上增加显式归一化 k-space DC Loss。
 
 如果后续获得经过验证的复数全采样参考图像，可以考虑增加 CineVN 使用的复数域 $`\perp`$-loss，以单独约束相位误差；但当前 `image_sos` 只提供幅度标签，不能仅凭幅度标签计算复数相位损失。是否启用该项，应先确认 `image_coil` 与灵敏度图能够构造可靠的复数参考图像，再通过消融实验验证。不要在没有复数参考标签的情况下把 $`\perp`$-loss 写成已启用的默认项。
 
-**注意：** `kspace_residual` 默认是监控指标，不与幅度 L1 相加形成第二个训练损失。CG 内部的测量数据一致性与图像先验约束已经通过每个 Cascade 的正规方程进行优化。若后续希望增加显式 k-space 残差反向传播项，需要单独配置其权重，并验证是否会与 CG 数据一致性产生重复约束。
+**注意：** 显式 k-space DC Loss 现已通过 `trainer.lambda_dc`（默认 `0.1`）加入训练总损失并参与反向传播，与 CG 内部每个 Cascade 的正规方程数据一致性项处于不同层次；若将 `lambda_dc` 设为 `0`，训练目标退化为仅幅度 L1 监督。调整该权重时仍需关注其与 CG 数据一致性可能产生的重复约束，并通过消融实验验证收益。
 
 ## 8. 训练、推理与配置要求
 
@@ -633,14 +637,14 @@ CineVN 原论文的 CG 模块采用数据一致性项与当前网络估计的正
 
 数据集按患者、视频或 volume 划分训练集、验证集和测试集，禁止同一患者/序列跨集合泄漏。若序列轴对应真实时间维，则必须按时间戳升序处理；若当前实验仍使用 Z 轴切片作为代理序列，则按物理 Z 坐标升序处理。训练时可以打乱序列的顺序，但不能打乱同一序列内部的帧顺序。
 
-首版训练过程中每个序列必须按帧顺序递推状态。每次更新参数时，默认监督指标为幅度 L1，同时记录 k-space 残差；二者在日志中分别保存。建议先完成以下递进实验：
+首版训练过程中每个序列必须按帧顺序递推状态。每次更新参数时，训练目标为归一化幅度 L1 与加权归一化 k-space DC Loss 之和，并分别记录 `mag_loss`、`dc_loss`、`weighted_dc_loss` 和 `total_loss`（训练与验证日志分别使用 `train_` / `val_` 前缀）；原有的幅度域评价指标与 `kspace_residual` 仍保留。建议先完成以下递进实验：
 
 1. **单帧基线**：关闭 CHM，只保留单通道 historyless 编码器、解码头和 CG 数据一致性，确认 SENSE 算子及 CG 本身能够正常训练。
 2. **历史信息版本**：启用 CHM 和长度为 2 的历史队列，检查历史 patch 对齐、Frame History Router 与状态更新是否正确。
 3. **级联结构对比**：比较不同 Cascade 数量、CG 迭代次数，以及完全共享、部分共享和阶段独立的参数设计。
 4. **流式推理验证**：在 eval 模式下逐帧推理，检查输出是否严格满足只依赖当前帧和过去帧的因果约束。
 
-训练初期先使用一个较短序列验证幅度 L1 能够下降、k-space 残差能够正常记录、梯度有限且无 NaN，再扩大数据规模。若训练需要截取连续帧片段，应明确片段起点的历史状态初始化方式；不能在训练中使用测试阶段无法获得的未来切片特征。
+训练初期先使用一个较短序列验证总损失与幅度 L1 能够下降、DC Loss 与 k-space 残差能够正常记录、梯度有限且无 NaN，再扩大数据规模。若训练需要截取连续帧片段，应明确片段起点的历史状态初始化方式；不能在训练中使用测试阶段无法获得的未来切片特征。
 
 ### 8.2 建议配置
 
@@ -662,6 +666,7 @@ CineVN 原论文的 CG 模块采用数据一致性项与当前网络估计的正
 | `lambda_init` | 0.1 | 数据一致性权重初始化值 |
 | `fft_norm` | ortho | 正交 FFT 归一化 |
 | `sampling_type` | `gro` | 使用 CineVN 内置的 GRO 变密度 Cartesian 采样 |
+| `trainer.lambda_dc` | 0.1 | 归一化 k-space DC Loss 权重 $`\lambda_{\mathrm{dc}}`$，总损失为 `mag_loss + lambda_dc * dc_loss` |
 
 这些默认值用于建立可复现的首版实验，不代表已经通过超参数搜索得到最优结果。配置项应允许命令行覆盖。当前工程已整理为独立的 CHM-VN 项目，`configs/streaming_chm.yaml` 为唯一默认配置（原 CineVN 冗余代码与 `configs/cine.yaml` 已移除）。
 
@@ -696,7 +701,7 @@ CineVN 原论文的 CG 模块采用数据一致性项与当前网络估计的正
 | 重建效果 | 在相同患者划分、掩膜和归一化条件下，比较 CineVN 基线、关闭 CHM 的版本和完整 CHM 版本 |
 | 资源开销 | 记录峰值显存、首层延迟、稳态单层延迟、参数量和吞吐量，并注明 GPU/CPU 型号及测试设置 |
 
-建议默认报告幅度 L1、幅度 PSNR、SSIM、NRMSE 和归一化 k-space 测量残差。幅度 L1 是默认监督损失；k-space 测量残差是默认监控指标。对于流式模型，还应分别报告首帧启动延迟和有历史状态后的稳态延迟。所有方法必须使用相同的数据划分、欠采样掩膜和归一化方式；比较时应注明基线是否使用了未来切片信息。
+建议默认报告幅度 L1、幅度 PSNR、SSIM、NRMSE 和归一化 k-space 测量残差。训练目标为归一化幅度 L1 与加权 k-space DC Loss 之和，日志中同时记录 `mag_loss`、`dc_loss`、`weighted_dc_loss` 和 `total_loss`；k-space 测量残差同时作为 DC Loss 和物理一致性监控指标。对于流式模型，还应分别报告首帧启动延迟和有历史状态后的稳态延迟。所有方法必须使用相同的数据划分、欠采样掩膜和归一化方式；比较时应注明基线是否使用了未来切片信息。
 
 ---
 
@@ -759,10 +764,10 @@ README 中应明确区分已经运行通过的测试、仅在合成数据上完�
 | `src/streaming_chm/model.py` | `StreamingCHM`：每 Cascade 独立 `CHM_k`、可学习 `rho_k`/`lambda_k`、`step` 与 `forward_sequence` |
 | `src/streaming_chm/data.py` | LabMRI HDF5 数据适配、8:1:1 清单读写与数据校验、按 volume 划分、观测数据准备 |
 | `src/streaming_chm/gro.py` | 从原 CineVN 最小化移植的 GRO 采样实现（`GROParam`/`GRO`/`GROMaskFunc`，保留版权声明，输出与原实现逐元素一致） |
-| `src/streaming_chm/losses.py`、`metrics.py` | 幅度 L1 监督、归一化 k-space 残差监控、L1/PSNR/SSIM/NRMSE 指标 |
+| `src/streaming_chm/losses.py`、`metrics.py` | 归一化幅度 L1、归一化 k-space DC Loss（复用 `kspace_residual_terms()` 残差计算）、L1/PSNR/SSIM/NRMSE 指标 |
 | `configs/streaming_chm.yaml` | 默认配置（字段对应第 8.2 节） |
 | `prepare_streaming_chm.py` / `check_streaming_chm.py` / `train_streaming_chm.py` / `evaluate_streaming_chm.py` / `infer_streaming_chm.py` | 按功能拆分的根目录入口脚本；均支持 `--config`、`--set key=value`、`--device`、`--data-root` 覆盖配置 |
-| `tests/test_streaming_chm.py` | 32 项 `unittest` 测试（无新增测试依赖） |
+| `tests/test_streaming_chm.py` | 33 项 `unittest` 测试（无新增测试依赖） |
 
 实现约定补充：
 - GRO 掩码使用本地 `src/streaming_chm/gro.py` 中的 `GROMaskFunc`（从原 CineVN 最小化移植，已与原实现逐元素比对一致），`acceleration=8`、`sampling_type=gro`；掩码种子为 `sha256(f"{mask_seed}:{volume_id}:{'fixed'|epoch}")` 前 8 位十六进制对 `2^31-1` 取模。验证/测试使用 `epoch=fixed`，训练按 epoch 变化；该种子及配置写入 `runs/.../config.yaml`、checkpoint 与评估 JSON。
@@ -783,11 +788,11 @@ python evaluate_streaming_chm.py --checkpoint runs/streaming_chm/checkpoints/bes
 python infer_streaming_chm.py --checkpoint runs/streaming_chm/checkpoints/best.pt --split test
 ```
 
-训练/评估常用覆盖示例：`--set model.use_chm=false`（无 CHM 基线）、`--set trainer.epochs=2`、`--set data.acceleration=8`、`--set data.max_frames=5`。各入口脚本与测试会自动把 `src` 加入 `sys.path`。原 CineVN 的入口、预处理、训练/推理包、旧配置与 checkpoint 已清理，不再依赖 `cinevn` 包。
+训练/评估常用覆盖示例：`--set model.use_chm=false`（无 CHM 基线）、`--set trainer.epochs=2`、`--set trainer.lambda_dc=0.05`（调整 k-space DC Loss 权重）、`--set data.acceleration=8`、`--set data.max_frames=5`。各入口脚本与测试会自动把 `src` 加入 `sys.path`。原 CineVN 的入口、预处理、训练/推理包、旧配置与 checkpoint 已清理，不再依赖 `cinevn` 包。
 
 ### 13.3 已运行通过的测试（环境：RTX 4060 Laptop GPU / CUDA，PyTorch 2.0.1+cu118，Python 3.10.22）
 
-- `python -m unittest tests.test_streaming_chm -v`：**32 项全部通过**，覆盖数据读取与真实 HDF5 FFT/RSS 一致性、GRO 掩码复用与确定性、volume 级划分、8:1:1 精确划分（155 个文件 → train 124 / val 15 / test 16）与可复现性、`prepare_dataset` 清单生成与每划分模型输入形状/有限性检查、CLI 通过 manifest 读取划分、掩码种子可复现性、未测位置/未来帧不影响当前测量与灵敏度图、FFT 往返、SENSE 伴随误差 `<1e-5`、CG 解析解一致、混合零残差 batch 与逐样本一致、非正曲率报错、U-Net 编码器严格符合第 4.2 节（无 Stem，`1→4→16` 加两个 16 通道残差块，Bottleneck 16 通道）、CHM 局部 `5×5` 窗口/边界裁剪/Top-k=5/越界屏蔽/历史为空旁路/参数按 Cascade 不共享、局部候选 gather 的 `local_sim` 形状 `[B, heads, N, 25]` 且与完整掩码参考实现的输出数值等价、FIFO 每帧只入队一次且 detach/无效帧不入队/切换序列清空、`step` 与 `forward_sequence` 一致、从预处理开始扰动未来帧时当前及更早帧输出不变、CHM 开关行为、连续 3 帧反向传播梯度有限且编码器/各解码头/各 CHM/各 `rho_k` 均有有限非零梯度、真实示例 `[1,15,448,256]` 全序列前向。
+- `python -m unittest tests.test_streaming_chm -v`：**33 项全部通过**，覆盖数据读取与真实 HDF5 FFT/RSS 一致性、GRO 掩码复用与确定性、volume 级划分、8:1:1 精确划分（155 个文件 → train 124 / val 15 / test 16）与可复现性、`prepare_dataset` 清单生成与每划分模型输入形状/有限性检查、CLI 通过 manifest 读取划分、掩码种子可复现性、未测位置/未来帧不影响当前测量与灵敏度图、FFT 往返、SENSE 伴随误差 `<1e-5`、CG 解析解一致、混合零残差 batch 与逐样本一致、非正曲率报错、U-Net 编码器严格符合第 4.2 节（无 Stem，`1→4→16` 加两个 16 通道残差块，Bottleneck 16 通道）、CHM 局部 `5×5` 窗口/边界裁剪/Top-k=5/越界屏蔽/历史为空旁路/参数按 Cascade 不共享、局部候选 gather 的 `local_sim` 形状 `[B, heads, N, 25]` 且与完整掩码参考实现的输出数值等价、FIFO 每帧只入队一次且 detach/无效帧不入队/切换序列清空、`step` 与 `forward_sequence` 一致、从预处理开始扰动未来帧时当前及更早帧输出不变、CHM 开关行为、连续 3 帧反向传播梯度有限且编码器/各解码头/各 CHM/各 `rho_k` 均有有限非零梯度、联合训练损失公式与梯度（含 `lambda_dc` 加权 DC Loss、`valid_mask` 排除无效帧）、真实示例 `[1,15,448,256]` 全序列前向。
 - `check_streaming_chm.py`：真实数据 `ifft2c` 与 `image_coil` 相对误差 `1.40e-7`，RSS 与 `image_sos` 相对误差 `5.15e-8`；默认模型参数量 `20,382`；首帧输出形状 `[1,448,256]` 且有限；GRO 每帧 32 条相位线（256/8）。
 
 ### 13.4 真实示例数据冒烟实验（仅冒烟，不构成性能结论）
@@ -862,11 +867,11 @@ python train_streaming_chm.py --config configs/streaming_chm.yaml --device cuda
 
 训练实现要点：
 - 每个 volume 按帧顺序逐帧调用 `model.step`，显式维护长度 `history_length=2` 的 FIFO 状态，历史特征入队时 detach；
-- 损失为幅度 L1（默认 `normalize_for_loss=true`，按帧最大幅度归一化），同步监控归一化 k-space 残差；
+- 损失为归一化幅度 L1 与归一化 k-space DC Loss 的加权和：`total_loss = mag_loss + lambda_dc * dc_loss`，其中 `normalize_for_loss=true` 按帧最大幅度归一化幅度项，`trainer.lambda_dc` 默认 `0.1`。DC 项复用 `kspace_residual_terms()`，使用未经幅值归一化的复数预测图像，与 `y_meas` 保持相同物理尺度和 `fft_norm`，仅约束已采样 k-space 位置并保留 `valid_mask`，完整参与反向传播；
 - Adam 优化器，逐帧反向传播并在每个 volume 上累积梯度后更新参数，带梯度裁剪；
-- 每个 epoch 在 val 划分上计算幅度域指标与 `kspace_residual`，分别保存 `runs/streaming_chm/checkpoints/best.pt`、`last.pt`、`metrics.jsonl` 和解析后的 `config.yaml`。
+- 每个 epoch 在 val 划分上计算幅度域指标、`kspace_residual` 及 `mag_loss`、`dc_loss`、`weighted_dc_loss`、`total_loss`（训练和验证日志分别使用 `train_` / `val_` 前缀），分别保存 `runs/streaming_chm/checkpoints/best.pt`、`last.pt`、`metrics.jsonl` 和解析后的 `config.yaml`。
 
-注意日志尺度：`train_mag_l1` 为归一化 L1；`val_mag_l1` 为原始幅度尺度，比较趋势时应使用 `val_mag_l1_norm`。
+注意日志尺度：`train_mag_l1` 与 `train_mag_loss` 为归一化 L1；`val_mag_l1` 为原始幅度尺度，比较趋势时应使用 `val_mag_l1_norm` 或 `val_mag_loss`；`dc_loss` 与 `kspace_residual` 均为归一化 k-space 残差，`weighted_dc_loss = lambda_dc * dc_loss`，`total_loss = mag_loss + weighted_dc_loss`。
 
 小规模冒烟命令（只使用 1 个训练 volume、前 5 帧，2 epoch）：
 
@@ -950,7 +955,7 @@ CHM-VN/
 │  ├─ history.py                # 帧级 FIFO 状态
 │  ├─ data.py                   # HDF5 适配、划分清单、GRO 掩码、观测数据准备
 │  ├─ gro.py                    # 从 CineVN 最小化移植的 GRO 采样
-│  ├─ losses.py                 # 幅度 L1 与 k-space 残差
+│  ├─ losses.py                 # 归一化幅度 L1 与归一化 k-space DC Loss
 │  ├─ metrics.py                # L1/PSNR/SSIM/NRMSE
 │  ├─ config.py                 # 配置加载/覆盖、路径、设备、随机种子、模型构建、划分读取
 │  ├─ prepare.py                # run_prepare 数据处理命令 + prepare_volume 单 volume 输入准备
@@ -958,7 +963,7 @@ CHM-VN/
 │  ├─ training.py               # run_train 训练与验证循环
 │  ├─ evaluation.py             # run_evaluate 流式评估与推理（evaluate/infer 共用）
 │  └─ __init__.py
-├─ tests/test_streaming_chm.py  # 32 项 unittest
+├─ tests/test_streaming_chm.py  # 33 项 unittest
 ├─ prepare_streaming_chm.py     # 数据处理入口
 ├─ check_streaming_chm.py       # 数据与单帧模型基础检查入口
 ├─ train_streaming_chm.py       # 训练入口
@@ -974,4 +979,4 @@ CHM-VN/
 
 原始 HDF5 数据默认位于项目上级目录 `../data/`（约 11GB，不纳入仓库；若放回项目内 `data/`，设置 `data.root: data` 即可）。
 
-清理与拆分后已重新运行 `python -m unittest tests.test_streaming_chm -v`，**32 项测试全部通过**；`prepare`、`check`、`train`、`infer` 子命令均已实际冒烟运行通过。当前代码只依赖 `torch`、`torchmetrics`、`numpy`、`h5py`、`PyYAML`。
+清理与拆分后已重新运行 `python -m unittest tests.test_streaming_chm -v`，**33 项测试全部通过**；`prepare`、`check`、`train`、`infer` 子命令均已实际冒烟运行通过。当前代码只依赖 `torch`、`torchmetrics`、`numpy`、`h5py`、`PyYAML`。

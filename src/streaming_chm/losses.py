@@ -75,3 +75,42 @@ def kspace_residual_terms(
         y_sq = y_sq * valid
     ratio = diff_sq.sum() / (y_sq.sum() + eps)
     return ratio, diff_sq, y_sq
+
+
+def streaming_chm_loss(
+        pred_complex: torch.Tensor,
+        target_mag: torch.Tensor,
+        y_meas: torch.Tensor,
+        mask: torch.Tensor,
+        sens: torch.Tensor,
+        valid_mask: torch.Tensor | None = None,
+        normalize_for_loss: bool = True,
+        lambda_dc: float = 0.1,
+        fft_norm: str = 'ortho',
+) -> dict[str, torch.Tensor]:
+    """Combined training loss: normalized magnitude L1 + weighted k-space DC loss.
+
+    `pred_complex` must be the raw complex prediction (not magnitude-normalized) so the
+    k-space residual shares the physical scale and FFT normalization of `y_meas`.
+    The DC term reuses `kspace_residual_terms`, which only evaluates sampled k-space
+    positions through `sense_forward` and excludes padded frames via `valid_mask`.
+
+    Returns:
+        Dict with graph-connected tensors: mag_loss, dc_loss, weighted_dc_loss, total_loss.
+    """
+    if lambda_dc < 0:
+        raise ValueError(f'lambda_dc must be >= 0, got {lambda_dc}')
+    mag_loss = magnitude_l1_loss(
+        pred_complex, target_mag, valid_mask=valid_mask, normalize=normalize_for_loss,
+    )
+    dc_loss, _, _ = kspace_residual_terms(
+        pred_complex, y_meas, mask, sens, valid_mask=valid_mask, fft_norm=fft_norm,
+    )
+    weighted_dc_loss = lambda_dc * dc_loss
+    total_loss = mag_loss + weighted_dc_loss
+    return {
+        'mag_loss': mag_loss,
+        'dc_loss': dc_loss,
+        'weighted_dc_loss': weighted_dc_loss,
+        'total_loss': total_loss,
+    }

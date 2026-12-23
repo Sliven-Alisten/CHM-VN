@@ -31,7 +31,7 @@ from streaming_chm.data import (
 )
 from streaming_chm.fft_sense import estimate_sens_from_kspace, fft2c, ifft2c, sense_adjoint, sense_forward
 from streaming_chm.history import FrameHistory, StreamingState
-from streaming_chm.losses import kspace_residual_terms, magnitude_l1_loss, per_frame_magnitude_l1
+from streaming_chm.losses import kspace_residual_terms, magnitude_l1_loss, per_frame_magnitude_l1, streaming_chm_loss
 from streaming_chm.metrics import summarize_metrics
 from streaming_chm.model import StreamingCHM
 
@@ -101,6 +101,7 @@ class TestDataAndConfig(unittest.TestCase):
         self.assertEqual(cfg['data']['root'], '../data')
         self.assertEqual(cfg['data']['split_seed'], 42)
         self.assertEqual(cfg['data']['split_manifest'], 'splits/split_manifest.json')
+        self.assertEqual(cfg['trainer']['lambda_dc'], 0.1)
 
     @unittest.skipUnless(DATA_FILE.is_file(), 'example data file not present')
     def test_real_h5_shapes_and_fft_consistency(self):
@@ -654,6 +655,59 @@ class TestTrainabilityAndIntegration(unittest.TestCase):
         for rho in model.rho:
             self.assertIsNotNone(rho.grad)
             self.assertGreater(float(rho.grad.abs().sum()), 0.0)
+
+    def test_combined_loss_formula_gradients_and_valid_mask(self):
+        t, c, h, w = 3, 2, 32, 16
+        kspace, mask, sens = _make_synthetic_sequence(t=t, c=c, h=h, w=w, seed=70)
+        y = kspace * mask
+        target = _rand_complex((1, t, h, w), seed=71).abs()
+        x = _rand_complex((1, t, h, w), seed=72)
+        lambda_dc = 0.25
+
+        pred = x.clone().requires_grad_(True)
+        parts = streaming_chm_loss(
+            pred, target, y, mask, sens, normalize_for_loss=True, lambda_dc=lambda_dc, fft_norm='ortho',
+        )
+        self.assertEqual(set(parts), {'mag_loss', 'dc_loss', 'weighted_dc_loss', 'total_loss'})
+        for name, value in parts.items():
+            self.assertTrue(value.requires_grad, f'{name} must stay connected to the graph')
+            self.assertTrue(torch.isfinite(value))
+        self.assertAlmostEqual(
+            float(parts['weighted_dc_loss'].detach()), lambda_dc * float(parts['dc_loss'].detach()), places=6,
+        )
+        self.assertAlmostEqual(
+            float(parts['total_loss'].detach()),
+            float(parts['mag_loss'].detach()) + float(parts['weighted_dc_loss'].detach()), places=6,
+        )
+        parts['total_loss'].backward()
+        self.assertIsNotNone(pred.grad)
+        total_grad = pred.grad.detach().clone()
+        self.assertGreater(float(pred.grad.abs().sum()), 0.0)
+
+        pred_mag = x.clone().requires_grad_(True)
+        mag_ref = magnitude_l1_loss(pred_mag, target, normalize=True)
+        mag_ref.backward()
+
+        pred_dc = x.clone().requires_grad_(True)
+        dc_ref, _, _ = kspace_residual_terms(pred_dc, y, mask, sens, fft_norm='ortho')
+        dc_ref.backward()
+        self.assertGreater(float(pred_dc.grad.abs().sum()), 0.0)
+        expected_grad = pred_mag.grad + lambda_dc * pred_dc.grad
+        self.assertTrue(torch.allclose(total_grad, expected_grad, atol=1e-5, rtol=1e-4))
+
+        valid = torch.tensor([[True, True, False]])
+        pred_valid = x.clone().requires_grad_(True)
+        parts_valid = streaming_chm_loss(
+            pred_valid, target, y, mask, sens, valid_mask=valid, lambda_dc=lambda_dc, fft_norm='ortho',
+        )
+        parts_valid['total_loss'].backward()
+        self.assertTrue(torch.allclose(pred_valid.grad[0, 2], torch.zeros_like(pred_valid.grad[0, 2])))
+
+        pred_sub = x[:, :2].clone().requires_grad_(True)
+        parts_sub = streaming_chm_loss(
+            pred_sub, target[:, :2], y[:, :2], mask[:, :2], sens[:, :2], lambda_dc=lambda_dc, fft_norm='ortho',
+        )
+        self.assertTrue(torch.allclose(parts_valid['total_loss'].detach(), parts_sub['total_loss'].detach(), atol=1e-6))
 
     def test_loss_and_kspace_residual_shapes_and_finite(self):
         model = _small_model().eval()

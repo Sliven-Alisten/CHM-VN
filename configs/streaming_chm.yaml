@@ -51,6 +51,7 @@ trainer:
   weight_decay: 0.0
   grad_clip: 1.0
   normalize_for_loss: true
+  lambda_dc: 0.1
   seed: 42
   device: cuda
   output_dir: runs/streaming_chm

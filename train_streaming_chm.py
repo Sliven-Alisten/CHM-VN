@@ -29,6 +29,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--output-dir', type=str, default=None, help='Shortcut for --set trainer.output_dir=...')
     parser.add_argument('--epochs', type=int, default=None, help='Shortcut for --set trainer.epochs=...')
     parser.add_argument('--lr', type=float, default=None, help='Shortcut for --set trainer.lr=...')
+    parser.add_argument('--lambda-dc', type=float, default=None, help='Shortcut for --set trainer.lambda_dc=...')
     return parser
 
 
@@ -45,6 +46,8 @@ def main(argv: list[str] | None = None) -> int:
         overrides.append(f'trainer.epochs={args.epochs}')
     if args.lr is not None:
         overrides.append(f'trainer.lr={args.lr}')
+    if args.lambda_dc is not None:
+        overrides.append(f'trainer.lambda_dc={args.lambda_dc}')
     cfg = load_config(args.config, overrides)
     return run_train(cfg)
 
