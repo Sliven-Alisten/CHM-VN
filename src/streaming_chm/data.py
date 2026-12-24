@@ -15,7 +15,9 @@ import numpy as np
 import torch
 
 from .cg import complex_cg, relative_residual
-from .fft_sense import estimate_sens_from_kspace, fft2c, ifft2c, sense_adjoint, sense_forward
+from .fft_sense import (
+    acs_sampling_coverage, estimate_sens_from_kspace, fft2c, ifft2c, sense_adjoint, sense_forward,
+)
 
 
 @dataclass
@@ -399,17 +401,22 @@ def generate_gro_mask(
         augment: bool = False,
         device: str | torch.device = 'cpu',
 ) -> torch.Tensor:
-    """Generate a GRO mask using the local port of CineVN's GROMaskFunc.
+    """Generate a strictly binary GRO mask using the local CineVN GROMaskFunc port.
+
+    Seed/offset behavior and the R=acceleration sampling budget are unchanged;
+    values are binarized with `(mask > 0).astype(np.float32)` so rounding collisions
+    or integer casts can never produce weights > 1 or negative values.
 
     Returns:
-        Float mask [T, 1, H, W] (all readout rows share the same phase-encode mask).
-        Applying it to kspace [T, C, H, W] yields y = M * kData.
+        Float mask [T, 1, H, W] with values strictly in {0.0, 1.0} (all readout rows
+        share the same phase-encode mask). Applying it to kspace [T, C, H, W] yields
+        y = M * kData.
     """
     from .gro import GROMaskFunc
 
     mask_func = GROMaskFunc(accelerations=[int(acceleration)])
     mask_2d = mask_func(num_frames=num_frames, num_cols=width, seed=seed, augment=augment)  # [T, W]
-    mask = torch.from_numpy(np.asarray(mask_2d, dtype=np.float32))  # [T, W]
+    mask = torch.from_numpy((np.asarray(mask_2d) > 0).astype(np.float32))  # [T, W], strictly {0, 1}
     mask = mask.view(num_frames, 1, 1, width).expand(num_frames, 1, height, width).contiguous()
     return mask.to(device)
 
@@ -420,22 +427,27 @@ def prepare_observed_data(
         calib_lines: int | None = 16,
         smooth_sigma: float = 2.0,
         sens_eps: float = 1e-6,
+        verbose: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Apply mask and estimate per-frame coil sensitivities from measured data only.
+    """Apply binary mask and estimate per-frame coil sensitivities from measured data only.
 
     Args:
         kspace: Full k-space [T, C, H, W] or [B, T, C, H, W] complex.
-        mask: Float mask [T, 1, H, W] or [B, T, 1, H, W].
+        mask: Sampling mask [T, 1, H, W] or [B, T, 1, H, W] (binarized via `mask > 0`).
+        verbose: If True, forward to `estimate_sens_from_kspace` to print per-frame ACS coverage.
 
     Returns:
-        (y_meas, sens): same leading shapes, y_meas = mask * kspace,
+        (y_meas, sens): same leading shapes, y_meas = mask * kspace (binary mask),
         sens estimated from y_meas with central calibration lines only.
     """
     if mask.ndim != kspace.ndim or mask.shape[-2:] != kspace.shape[-2:]:
         raise ValueError(f'Mask shape {tuple(mask.shape)} is incompatible with kspace {tuple(kspace.shape)}')
-    y_meas = kspace * mask
+    if mask.is_complex():
+        raise TypeError('mask must be real-valued')
+    mask_bin = (mask > 0).to(device=kspace.device, dtype=kspace.real.dtype)
+    y_meas = kspace * mask_bin
     sens = estimate_sens_from_kspace(
-        y_meas, mask, calib_lines=calib_lines, smooth_sigma=smooth_sigma, eps=sens_eps,
+        y_meas, mask_bin, calib_lines=calib_lines, smooth_sigma=smooth_sigma, eps=sens_eps, verbose=verbose,
     )
     return y_meas, sens
 
@@ -503,48 +515,10 @@ def acs_coverage(mask: torch.Tensor, calib_lines: int | None = 16) -> dict:
     """Report actual measured coverage of the central ACS calibration window.
 
     GRO lines are not automatically added; incomplete ACS coverage is reported
-    so data/sampling issues are visible before training.
+    so data/sampling issues are visible before training. Also reports total_lines,
+    sampled_lines and actual acceleration total_lines / sampled_lines.
     """
-    m = torch.as_tensor(mask).detach().float().cpu()
-    if m.ndim == 5:
-        m = m.reshape(-1, *m.shape[-3:])
-    elif m.ndim == 3:
-        m = m.unsqueeze(1)
-    elif m.ndim != 4:
-        raise ValueError(f'acs_coverage expects mask [..., 1, H, W] or [..., H, W], got {tuple(mask.shape)}')
-    # [N, C, H, W] -> fraction of measured samples per phase-encode column [N, W]
-    sampled_col_fraction = m.mean(dim=1).mean(dim=1)
-    sampled_line = (sampled_col_fraction > 0).float()
-    width = m.shape[-1]
-    lines_per_frame = sampled_line.sum(dim=-1)
-    if calib_lines is None:
-        calib = width
-        start = 0
-    else:
-        if int(calib_lines) <= 0:
-            raise ValueError(f'calib_lines must be positive or None, got {calib_lines!r}')
-        calib = min(int(calib_lines), width)
-        start = (width - calib) // 2
-    end = start + calib
-    coverage = sampled_line[:, start:end].mean(dim=-1)
-    actual_acc = width / lines_per_frame.clamp_min(1.0)
-    return {
-        'calib_lines_configured': None if calib_lines is None else int(calib_lines),
-        'acs_window': [int(start), int(end)],
-        'acs_window_fraction_of_width': float(calib / width),
-        'coverage_per_frame': [float(v) for v in coverage],
-        'coverage_mean': float(coverage.mean()),
-        'coverage_min': float(coverage.min()),
-        'coverage_max': float(coverage.max()),
-        'complete_frames': int((coverage >= 1.0 - 1e-6).sum()),
-        'total_frames': int(coverage.numel()),
-        'acs_complete': bool((coverage >= 1.0 - 1e-6).all()),
-        'measured_lines_per_frame_mean': float(lines_per_frame.mean()),
-        'actual_acceleration_mean': float(actual_acc.mean()),
-        'actual_acceleration_min': float(actual_acc.min()),
-        'actual_acceleration_max': float(actual_acc.max()),
-        'measured_width_fraction_mean': float((lines_per_frame / width).mean()),
-    }
+    return acs_sampling_coverage(mask, calib_lines=calib_lines)
 
 
 def sensitivity_normalization_stats(sens: torch.Tensor) -> dict:
@@ -564,6 +538,7 @@ def sensitivity_normalization_stats(sens: torch.Tensor) -> dict:
         'rss_min': float(rss_cpu.min()),
         'rss_max': float(rss_cpu.max()),
         'rss_mean': float(rss_cpu.mean()),
+        'rss_std': float(rss_cpu.std()),
         'rss_mean_on_signal': signal_mean,
         'rss_max_excess_over_one': float((rss_cpu - 1.0).max()),
         'fraction_rss_gt_one': float((rss_cpu > 1.0 + 1e-4).float().mean()),

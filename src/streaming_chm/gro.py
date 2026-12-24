@@ -59,7 +59,12 @@ class GROParam:
 
 
 def GRO(param: GROParam, offset: float = 0, return_indices: bool = False):
-    """Generate a k-t GRO sampling pattern (kept numerically identical to CineVN)."""
+    """Generate a k-t GRO sampling pattern (CineVN sampling positions).
+
+    Sampling positions, seed/offset handling and PEInd/FRInd are unchanged from
+    CineVN; the returned `samp` array is strictly binarized to {0.0, 1.0} so that
+    rounding collisions or multi-echo accumulation (`> 1`) never weight k-space.
+    """
     n = param.n
     FR = param.FR
     N = param.PE
@@ -108,6 +113,7 @@ def GRO(param: GROParam, offset: float = 0, return_indices: bool = False):
 
             samp[vC.astype(int) - 1, j, e] += kk
 
+    samp = (samp > 0).astype(samp.dtype)
     if return_indices:
         return PEInd, FRInd, samp
     return samp
@@ -154,7 +160,7 @@ class GROMaskFunc:
         param = GROParam(PE=num_cols, FR=num_frames, n=num_samples_per_frame, E=1)
         offset = self.rng.random() if augment else 0
         samp = GRO(param, offset=offset)
-        return samp.T[0]
+        return (samp.T[0] > 0).astype(np.float32)
 
     def __call__(
             self,
@@ -173,4 +179,4 @@ class GROMaskFunc:
         assert mask.ndim == 2, f'Mask should have 2 dimensions, but has {mask.ndim}'
         assert mask.shape[0] == num_frames, 'Temporal size of mask and target shape do not match'
         assert mask.shape[1] == num_cols, 'Number of columns of mask and target shape do not match'
-        return mask.astype(np.uint8)
+        return (mask > 0).astype(np.uint8)

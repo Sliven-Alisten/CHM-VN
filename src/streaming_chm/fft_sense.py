@@ -121,18 +121,87 @@ def _gaussian_blur_complex(x: torch.Tensor, sigma: float) -> torch.Tensor:
     return out.reshape(*leading, c, h, w)
 
 
+def acs_sampling_coverage(mask: torch.Tensor, calib_lines: int | None = 16) -> dict:
+    """Per-frame central ACS coverage and actual acceleration (never adds lines).
+
+    A phase-encode line (column along W) counts as sampled when it is sampled at
+    least one spatial row. `total_lines / sampled_lines` is reported alongside
+    per-frame acceleration statistics.
+    """
+    m = torch.as_tensor(mask).detach()
+    if m.is_complex():
+        raise TypeError('mask must be real-valued')
+    m = m.float().cpu()
+    if m.ndim == 2:
+        m = m.unsqueeze(0).unsqueeze(0)
+    elif m.ndim == 3:
+        m = m.unsqueeze(1)
+    elif m.ndim == 5:
+        m = m.reshape(-1, m.shape[-3], m.shape[-2], m.shape[-1])
+    elif m.ndim != 4:
+        raise ValueError(f'acs coverage expects mask [..., 1, H, W] or [..., H, W], got {tuple(mask.shape)}')
+    sampled_col_fraction = (m > 0).float().mean(dim=1).mean(dim=1)  # [N, W]
+    sampled_line = (sampled_col_fraction > 0).float()
+    num_frames, width = m.shape[0], m.shape[-1]
+    lines_per_frame = sampled_line.sum(dim=-1)
+    if calib_lines is None:
+        calib = width
+        start = 0
+    else:
+        if int(calib_lines) <= 0:
+            raise ValueError(f'calib_lines must be positive or None, got {calib_lines!r}')
+        calib = min(int(calib_lines), width)
+        start = (width - calib) // 2
+    end = start + calib
+    coverage = sampled_line[:, start:end].mean(dim=-1)
+    actual_acc = width / lines_per_frame.clamp_min(1.0)
+    total_lines = int(width * num_frames)
+    sampled_lines = int(lines_per_frame.sum())
+    return {
+        'calib_lines_configured': None if calib_lines is None else int(calib_lines),
+        'acs_window': [int(start), int(end)],
+        'acs_window_fraction_of_width': float(calib / width),
+        'coverage_per_frame': [float(v) for v in coverage],
+        'coverage_mean': float(coverage.mean()),
+        'coverage_min': float(coverage.min()),
+        'coverage_max': float(coverage.max()),
+        'complete_frames': int((coverage >= 1.0 - 1e-6).sum()),
+        'total_frames': int(num_frames),
+        'acs_complete': bool((coverage >= 1.0 - 1e-6).all()),
+        'measured_lines_per_frame': [int(v) for v in lines_per_frame],
+        'measured_lines_per_frame_mean': float(lines_per_frame.mean()),
+        'total_lines': total_lines,
+        'sampled_lines': sampled_lines,
+        'actual_acceleration_total_over_sampled': (float(total_lines / sampled_lines) if sampled_lines > 0 else None),
+        'actual_acceleration_mean': float(actual_acc.mean()),
+        'actual_acceleration_min': float(actual_acc.min()),
+        'actual_acceleration_max': float(actual_acc.max()),
+        'measured_width_fraction_mean': float((lines_per_frame / width).mean()),
+    }
+
+
 def estimate_sens_from_kspace(
         y_meas: torch.Tensor,
         mask: torch.Tensor,
         calib_lines: int | None = 16,
         smooth_sigma: float = 2.0,
         eps: float = 1e-6,
+        verbose: bool = False,
 ) -> torch.Tensor:
     """Estimate coil sensitivities from the current frame's undersampled measurement.
 
-    Only the measured k-space is used (no reference image / future frames). Central
-    calibration lines along the last spatial axis (phase encoding, W) are selected,
-    transformed to a low-resolution coil image, optionally smoothed and RSS-normalized.
+    Only the current frame's measured k-space and binary sampling mask are used
+    (no GT, full k-space unmeasured lines, calibration ground truth or future frames).
+    Central calibration lines along W are selected with the binary mask `(mask > 0)`,
+    transformed to a low-resolution coil image, smoothed with `_gaussian_blur_complex`
+    (`smooth_sigma`, default 2.0) and then RSS-normalized across coils.
+
+    Note: GRO does not guarantee full sampling of the central `calib_lines` lines;
+    actual per-frame ACS coverage is computed from `mask` and reported (printed when
+    `verbose=True`) without adding any sampling lines. Complex smoothing blurs real
+    and imaginary parts independently (can attenuate signal where coil phase varies
+    steeply); RSS re-normalization is always applied after smoothing with denominator
+    `max(rss, eps * rss_max)` (zero-safe, scale-equivariant, unit RSS on signal pixels).
 
     Args:
         y_meas: Complex undersampled k-space [..., C, H, W] (already masked or not).
@@ -140,28 +209,55 @@ def estimate_sens_from_kspace(
         calib_lines: Number of central calibration lines along W. None/<=0 keeps all
             measured lines.
         smooth_sigma: Gaussian smoothing sigma in pixels; <=0 disables smoothing.
-        eps: Relative/absolute protection for the RSS denominator.
+        eps: Relative RSS floor factor (`eps * rss_max`) protecting small/empty pixels.
+        verbose: If True, print per-frame central ACS coverage and actual acceleration.
 
     Returns:
-        Complex sensitivity maps [..., C, H, W] normalized to unit RSS where signal is present.
+        Complex sensitivity maps [..., C, H, W] with RSS == 1 wherever pre-normalized
+        RSS exceeds `eps * rss_max` and 0 on all-zero maps (never NaN/Inf).
     """
     if not torch.is_complex(y_meas):
         raise TypeError('y_meas must be complex')
     if mask.is_complex():
         raise TypeError('mask must be real-valued')
+    if mask.shape[-2:] != y_meas.shape[-2:]:
+        raise ValueError(f'Mask spatial shape {tuple(mask.shape[-2:])} does not match y_meas {tuple(y_meas.shape[-2:])}')
+
+    mask_bin = (mask > 0).to(device=y_meas.device, dtype=y_meas.real.dtype)
+    cov_calib = calib_lines if (calib_lines is None or calib_lines > 0) else None
+    acs_stats = acs_sampling_coverage(mask_bin, calib_lines=cov_calib)
+    if verbose:
+        r_tot = acs_stats['actual_acceleration_total_over_sampled']
+        r_str = f'{r_tot:.4f}' if r_tot is not None else 'n/a'
+        cov_list = [round(v, 4) for v in acs_stats['coverage_per_frame']]
+        print(
+            f"[acs_coverage][estimate_sens_from_kspace] calib_lines={calib_lines} "
+            f"window={acs_stats['acs_window']} coverage_per_frame={cov_list} "
+            f"mean={acs_stats['coverage_mean']:.4f} min={acs_stats['coverage_min']:.4f} "
+            f"max={acs_stats['coverage_max']:.4f} complete_frames={acs_stats['complete_frames']}/"
+            f"{acs_stats['total_frames']} acs_complete={acs_stats['acs_complete']} "
+            f"actual_R(total/sampled)={r_str} actual_R_mean={acs_stats['actual_acceleration_mean']:.4f}",
+            flush=True,
+        )
+
     w = y_meas.shape[-1]
-    kspace = y_meas * mask
+    kspace = y_meas * mask_bin
     if calib_lines is not None and calib_lines > 0 and calib_lines < w:
-        cal = torch.zeros(w, device=y_meas.device, dtype=torch.float32)
+        cal = torch.zeros(w, device=y_meas.device, dtype=y_meas.real.dtype)
         start = (w - calib_lines) // 2
         cal[start:start + calib_lines] = 1.0
-        kspace = kspace * cal.to(dtype=mask.dtype)
+        kspace = kspace * cal
 
     lowres = ifft2c(kspace)  # [..., C, H, W]
     if smooth_sigma and smooth_sigma > 0:
         lowres = _gaussian_blur_complex(lowres, smooth_sigma)
 
-    rss_sq = (lowres.abs() ** 2).sum(dim=-3, keepdim=True)  # [..., 1, H, W]
-    scale = rss_sq.amax(dim=(-2, -1), keepdim=True).clamp_min(1e-12)
-    denom = torch.sqrt(rss_sq + (eps * scale) ** 2 + eps ** 2)
-    return lowres / denom
+    # RSS normalization strictly after smoothing, with relative floor and zero guard.
+    rss = (lowres.abs() ** 2).sum(dim=-3, keepdim=True).sqrt()  # [..., 1, H, W]
+    rss_max = rss.amax(dim=(-2, -1), keepdim=True)
+    floor = rss_max * float(eps) if eps and eps > 0 else torch.zeros_like(rss_max)
+    denom = torch.maximum(rss, floor)
+    tiny = torch.finfo(rss.dtype).tiny
+    valid = torch.isfinite(denom) & (denom > tiny)
+    safe_denom = torch.where(valid, denom, torch.ones_like(denom))
+    return torch.where(valid, lowres / safe_denom, torch.zeros_like(lowres))

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
 
@@ -222,7 +224,8 @@ class StreamingCHM(nn.Module):
             frame_id: int = 0,
             valid: bool | torch.Tensor = True,
             sequence_id: int | list[int] | torch.Tensor = 0,
-    ) -> tuple[torch.Tensor, StreamingState]:
+            return_diagnostics: bool = False,
+    ) -> tuple:
         """Reconstruct one frame given the FIFO snapshot of completed frames.
 
         Args:
@@ -235,9 +238,13 @@ class StreamingCHM(nn.Module):
                 never pushed into the FIFO.
             sequence_id: Scalar or per-sample sequence ids; changing a sample's
                 sequence id clears its FIFO before this frame.
+            return_diagnostics: If True, also return a dict of detached scalars
+                (last-cascade CG linear-system relative residual, gate mean/std
+                when gate was active, alpha mean/std). Default False is unchanged.
 
         Returns:
-            (x_t, new_state): complex reconstruction [B, H, W] and updated state.
+            (x_t, new_state) normally, or (x_t, new_state, diagnostics) when
+            `return_diagnostics=True`.
         """
         if y_t.ndim != 4 or not torch.is_complex(y_t):
             raise ValueError(f'y_t must be complex [B, C, H, W], got {tuple(y_t.shape)} dtype={y_t.dtype}')
@@ -300,12 +307,22 @@ class StreamingCHM(nn.Module):
         )  # [B, 1, 1, 1]
 
         x = ahy
+        gate_first_moments: list[float] = []
+        gate_second_moments: list[float] = []
         for k in range(self.num_cascades):
             mag = x.abs().unsqueeze(1)  # [B, 1, H, W]
             bottleneck, skips = self.encoder(mag / scale)
             feat = bottleneck
             if self.use_chm and slots is not None:
-                feat = self.chms[k](bottleneck, slots[0], slots[1])  # type: ignore[index]
+                if return_diagnostics:
+                    feat, chm_stats = self.chms[k](bottleneck, slots[0], slots[1], return_stats=True)  # type: ignore[index]
+                    gate_t = chm_stats.get('gate')
+                    if gate_t is not None:
+                        g_f = gate_t.detach().float()
+                        gate_first_moments.append(float(g_f.mean()))
+                        gate_second_moments.append(float(g_f.square().mean()))
+                else:
+                    feat = self.chms[k](bottleneck, slots[0], slots[1])  # type: ignore[index]
             delta_mag = self.decoders[k](feat, skips) * scale
             mag_z = (mag + delta_mag).clamp_min(0.0)
             z = mag_z[:, 0] * x / (x.abs() + self.phase_eps)
@@ -335,6 +352,36 @@ class StreamingCHM(nn.Module):
                 new_state = snapshot
         else:
             new_state = snapshot
+
+        if return_diagnostics:
+            with torch.no_grad():
+                lin_res = self.linear_system_residual(x, ahy, z, sens_t, mask_f)  # [B] detached
+                lin_res_mean = float(lin_res.float().mean())
+            alphas = [float(chm.alpha.detach().cpu()) for chm in self.chms] if self.chms is not None else []
+            if alphas:
+                alpha_mean = sum(alphas) / len(alphas)
+                alpha_std = math.sqrt(sum((a - alpha_mean) ** 2 for a in alphas) / len(alphas))
+            else:
+                alpha_mean = None
+                alpha_std = None
+            if gate_first_moments:
+                n_g = len(gate_first_moments)
+                gate_mean = sum(gate_first_moments) / n_g
+                gate_var = max(sum(gate_second_moments) / n_g - gate_mean * gate_mean, 0.0)
+                gate_std = math.sqrt(gate_var)
+            else:
+                gate_mean = None
+                gate_std = None
+            diag = {
+                'linear_system_relative_residual': lin_res,
+                'linear_system_relative_residual_mean': lin_res_mean,
+                'gate_mean': gate_mean,
+                'gate_std': gate_std,
+                'alpha_mean': alpha_mean,
+                'alpha_std': alpha_std,
+                'gate_alpha': alphas,
+            }
+            return x, new_state, diag
 
         return x, new_state
 

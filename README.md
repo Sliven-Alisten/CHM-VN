@@ -168,7 +168,7 @@ return x, state
 
 当前 Z 轴切片仅为代理序列，不代表真实动态 MRI 时间帧。按序列顺序处理，训练可打乱 volume，不能打乱内部帧。沿用现有 8:1:1 划分清单；已知患者 ID 时按患者分组，未知时明确 volume 级隔离的限制。
 
-沿用本地 `gro.py` 的 CineVN GRO 实现，默认 R=8；保持原 seed/offset、训练 epoch 变化及验证测试固定掩码，不改变采样预算。灵敏度图仅来自当前已测 ACS 或推理可获得的独立校准数据，默认中心 16 线、平滑 sigma=2.0、RSS 归一化。不得使用 GT、全采样未测数据或未来帧作为模型输入。
+沿用本地 `gro.py` 的 CineVN GRO 实现，默认 R=8；保持原 seed/offset、训练 epoch 变化及验证测试固定掩码，不改变采样预算。所有出口掩码严格二值化为 `{0.0, 1.0}`（`(mask > 0)`），杜绝舍入碰撞累加值 `>1` 或整型回绕污染 `y` 与 `A^H A`；诊断同时报告实际加速率 `total_lines / sampled_lines`。灵敏度图仅来自当前已测 ACS 或推理可获得的独立校准数据，默认中心 16 线、平滑 sigma=2.0（复数实虚部分别高斯平滑），平滑后重新做 RSS 归一化（分母 `max(rss, eps*rss_max)`，零分母安全、尺度等变、信号像素 RSS=1）。不得使用 GT、全采样未测数据或未来帧作为模型输入。
 
 训练前通过 check 入口检查：Full RSS 与 GT 的方向及尺度、Full SENSE（仅离线诊断）、zero-filled 与无学习 CG 基线、ACS 实际覆盖率、实际加速率、灵敏度归一化、FFT/SENSE 伴随误差及 CG 残差。全采样诊断与正式推理隔离。若 ACS 不完整应报告，不自动增加采样线。
 
@@ -216,7 +216,7 @@ SSIM 使用可微 7×7 uniform window、data_range=1；与现有评价协议核�
 | grad_clip | 1.0 |
 | l1_weight / ssim_weight / lambda_dc | 0.8 / 0.2 / 0.1 |
 
-每 volume 内逐帧 backward，按有效帧数平均梯度，每 volume 更新一次参数。Scheduler 按实际 optimizer update 推进。记录 LR、global_step、裁剪前梯度范数、裁剪比例、gate/alpha、各损失和验证指标。保存 `best_psnr.pt`、`best_ssim.pt`、`last.pt`，含模型、optimizer、scheduler、epoch、global_step、随机状态、配置及最佳指标；支持新版 checkpoint resume。旧 checkpoint 不兼容时明确报错，不实现旧模型兼容分支。
+每 volume 内逐帧 backward，按有效帧数平均梯度，每 volume 更新一次参数。Scheduler 按实际 optimizer update 推进。训练日志记录 LR、global_step、裁剪前梯度范数 `grad_norm_before_clip`、裁剪比例 `grad_clip_ratio`、`kspace_residual`、末级 CG 线性系统相对残差 `linear_system_relative_residual`（epoch 汇总为 `train_linear_system_relative_residual`）、`gate_mean`/`gate_std`（有有效历史门控生效的帧上统计，CHM 关闭或无门控帧为 null）、`alpha_mean`/`alpha_std` 与 `gate_alpha`、各损失和验证指标，并在验证阶段按统一计时口径记录 `avg_frame_inference_ms`（及 `val_avg_frame_inference_ms`/`val_first_frame_ms`/`val_steady_frame_ms`）。保存 `best_psnr.pt`、`best_ssim.pt`、`last.pt`，含模型、optimizer、scheduler、epoch、global_step、随机状态、配置及最佳指标；支持新版 checkpoint resume。旧 checkpoint 不兼容时明确报错，不实现旧模型兼容分支。
 
 ## 8. 训练与推理入口
 

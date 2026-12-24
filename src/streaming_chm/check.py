@@ -58,7 +58,8 @@ def run_check(cfg: dict, file: str | None = None) -> int:
     print('[data_check]', json.dumps(info, indent=2, ensure_ascii=False), flush=True)
 
     sample = load_volume(path, max_frames=cfg['data'].get('max_frames'))
-    y, mask, sens, target = prepare_tensors(sample, cfg, device, epoch=None)
+    # verbose=True makes estimate_sens_from_kspace print per-frame central ACS coverage directly.
+    y, mask, sens, target = prepare_tensors(sample, cfg, device, epoch=None, verbose=True)
     y_t, mask_t, sens_t, target_t = y[0], mask[0], sens[0], target[0]
     if device.type == 'cuda':
         torch.cuda.synchronize(device)
@@ -84,8 +85,51 @@ def run_check(cfg: dict, file: str | None = None) -> int:
 
     # --- Offline physics / baseline diagnostics (isolated from model inputs) ---
     calib_lines = cfg['data'].get('calib_lines', 16)
-    acs = acs_coverage(mask_t, calib_lines=calib_lines)
-    sens_stats = sensitivity_normalization_stats(sens_t)
+    acs = acs_coverage(mask, calib_lines=calib_lines)
+    sens_stats = sensitivity_normalization_stats(sens)
+
+    m_cpu = mask.detach().float().cpu()
+    m_frames = m_cpu.reshape(-1, m_cpu.shape[-3], m_cpu.shape[-2], m_cpu.shape[-1])  # [T, C_mask, H, W]
+    sampled_cols = (m_frames[:, 0].amax(dim=1) > 0)  # [T, W]
+    lines_per_frame = sampled_cols.sum(dim=-1)
+    width_cols = int(m_cpu.shape[-1])
+    total_pe_lines = int(width_cols * lines_per_frame.numel())
+    sampled_pe_lines = int(lines_per_frame.sum().item())
+    actual_r_total = (total_pe_lines / sampled_pe_lines) if sampled_pe_lines > 0 else None
+    nominal_r = int(cfg['data'].get('acceleration', 8))
+    mask_check = {
+        'shape': list(mask.shape),
+        'dtype': str(mask.dtype),
+        'min': float(m_cpu.min()),
+        'max': float(m_cpu.max()),
+        'all_binary_0_or_1': bool(((m_cpu == 0.0) | (m_cpu == 1.0)).all()),
+        'count_negative': int((m_cpu < 0).sum()),
+        'count_gt_one': int((m_cpu > 1).sum()),
+        'all_finite': bool(torch.isfinite(m_cpu).all()),
+        'nominal_acceleration': nominal_r,
+        'nominal_lines_per_frame': int(round(width_cols / nominal_r)),
+        'sampled_lines_per_frame': [int(v) for v in lines_per_frame],
+        'total_lines': total_pe_lines,
+        'sampled_lines': sampled_pe_lines,
+        'actual_acceleration_total_over_sampled': actual_r_total,
+        'actual_acceleration_mean': float((width_cols / lines_per_frame.clamp_min(1)).mean()),
+    }
+    print(
+        f"[mask_check] shape={mask_check['shape']} min={mask_check['min']} max={mask_check['max']} "
+        f"all_binary={mask_check['all_binary_0_or_1']} neg={mask_check['count_negative']} "
+        f"gt1={mask_check['count_gt_one']} sampled_lines/frame={mask_check['sampled_lines_per_frame']} "
+        f"nominal_R={nominal_r} actual_R(total/sampled)={actual_r_total} "
+        f"(total_lines={total_pe_lines}, sampled_lines={sampled_pe_lines})",
+        flush=True,
+    )
+    print(
+        f"[acs_coverage][check] calib_lines={calib_lines} window={acs['acs_window']} "
+        f"coverage_per_frame={[round(v, 4) for v in acs['coverage_per_frame']]} "
+        f"mean={acs['coverage_mean']:.4f} min={acs['coverage_min']:.4f} max={acs['coverage_max']:.4f} "
+        f"complete_frames={acs['complete_frames']}/{acs['total_frames']} acs_complete={acs['acs_complete']} "
+        f"(incomplete ACS reported only; no lines added)",
+        flush=True,
+    )
 
     height, width = sample.kspace.shape[-2:]
     probe = _complex_probe((1, 2, height, width), device, seed=0)
@@ -116,11 +160,30 @@ def run_check(cfg: dict, file: str | None = None) -> int:
         nlc_report = _baseline_report(nlc, y_t, mask_t, sens_t, target_t, fft_norm)
         nlc_report['cg'] = nlc_info
 
+    full_rss_err = full_diag['full_rss_vs_gt']['rel_l2']
+    print(
+        f"[physics_check] fft_norm={fft_norm} fft_roundtrip_rel_err={fft_err:.3e} "
+        f"sense_adjoint_rel_err={adj_err:.3e} (pass <1e-5: {adj_err < 1e-5}) "
+        f"sens_rss(mean/min/max)={sens_stats['rss_mean']:.6f}/{sens_stats['rss_min']:.6f}/"
+        f"{sens_stats['rss_max']:.6f} full_rss_vs_gt_rel_l2={full_rss_err:.3e}",
+        flush=True,
+    )
+    print(
+        f"[baselines_summary] zero_filled: PSNR={zf_report['psnr']:.4f} dB, SSIM={zf_report['ssim']:.4f}, "
+        f"kspace_residual={zf_report['kspace_residual']:.6f} | "
+        f"no_learning_cg: PSNR={nlc_report['psnr']:.4f} dB, SSIM={nlc_report['ssim']:.4f}, "
+        f"kspace_residual={nlc_report['kspace_residual']:.6f}, "
+        f"linear_sys_rel_res={nlc_info['linear_system_relative_residual_mean']:.3e}",
+        flush=True,
+    )
+
     diagnostics = {
         'device': str(device),
         'fft_norm': fft_norm,
         'fft_roundtrip_rel_err': fft_err,
         'sense_adjoint_rel_err': adj_err,
+        'sense_adjoint_rel_err_lt_1e_5': bool(adj_err < 1e-5),
+        'mask_value_check': mask_check,
         'acs_coverage': acs,
         'sensitivity_normalization': sens_stats,
         'cg_fixed_lambda': cg_diag,

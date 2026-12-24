@@ -412,15 +412,21 @@ class CausalHistoryModel(nn.Module):
             history: list[torch.Tensor] | None,
             history_valid: list[torch.Tensor] | torch.Tensor | None = None,
             return_attn: bool = False,
+            return_stats: bool = False,
     ):
         """Fuse valid past bottleneck features into the current feature.
 
         Empty history or all-invalid history returns `current` exactly.
+        When `return_stats=True` (and `return_attn=False`), returns `(out, stats)`
+        with detached `gate` (`None` on bypass) and `alpha`, without collecting
+        attention matrices.
         """
         if current.ndim != 4 or current.shape[1] != self.dim:
             raise ValueError(f'CHM expects [B,{self.dim},H,W], got {tuple(current.shape)}')
         b = current.shape[0]
         if history is None or len(history) == 0:
+            if return_stats and not return_attn:
+                return current, {'gate': None, 'alpha': self.alpha.detach()}
             return (current, {}) if return_attn else current
         if len(history) > self.history_length:
             raise ValueError(
@@ -434,6 +440,8 @@ class CausalHistoryModel(nn.Module):
         masks = _normalize_history_valid(history_valid, b, len(history), current.device)
         any_valid = torch.stack(masks, dim=0).any(dim=0)  # [B]
         if not bool(any_valid.any()):
+            if return_stats and not return_attn:
+                return current, {'gate': None, 'alpha': self.alpha.detach()}
             return (current, {}) if return_attn else current
 
         projected = [self.history_proj(h) for h in history]
@@ -480,4 +488,6 @@ class CausalHistoryModel(nn.Module):
                 'any_valid': any_valid,
             }
             return out, info
+        if return_stats:
+            return out, {'gate': gate.detach(), 'alpha': self.alpha.detach()}
         return out

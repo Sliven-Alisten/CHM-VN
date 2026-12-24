@@ -16,9 +16,22 @@ from .config import (
     CHECKPOINT_FORMAT, build_model, load_checkpoint, resolve_path, resolve_split,
     select_device, set_seed, validate_config,
 )
+from .evaluation import summarize_timing
 from .losses import magnitude_l1_loss, streaming_chm_loss
 from .metrics import summarize_metrics
 from .prepare import prepare_volume
+
+
+def _alpha_stats(model) -> tuple[list[float], float | None, float | None]:
+    """Per-cascade alpha values plus their mean and std (None when CHM is off)."""
+    if model.chms is None:
+        return [], None, None
+    alphas = [float(chm.alpha.detach().cpu()) for chm in model.chms]
+    if not alphas:
+        return alphas, None, None
+    mean = sum(alphas) / len(alphas)
+    std = math.sqrt(sum((a - mean) ** 2 for a in alphas) / len(alphas))
+    return alphas, mean, std
 
 
 def warmup_cosine_factor(
@@ -115,8 +128,14 @@ def _save_checkpoint(
     torch.save(ckpt, path)
 
 
-def _validate(model, paths: list[Path], cfg: dict, device: torch.device) -> dict[str, float]:
-    """Validation with equal valid-frame averaging (same losses as training)."""
+def _validate(model, paths: list[Path], cfg: dict, device: torch.device) -> dict:
+    """Validation with equal valid-frame averaging and per-frame inference timing.
+
+    Losses/metrics match training definitions. Timing measures full `model.step`
+    (eval + no_grad, fresh FIFO per sequence, pre-sliced inputs on device, excluding
+    H5 I/O, mask/sens preparation, metrics and loss computation) and includes each
+    sequence's first frame in `avg_frame_inference_ms`.
+    """
     trainer_cfg = cfg['trainer']
     l1_weight = float(trainer_cfg['l1_weight'])
     ssim_weight = float(trainer_cfg['ssim_weight'])
@@ -126,13 +145,42 @@ def _validate(model, paths: list[Path], cfg: dict, device: torch.device) -> dict
     residual_energy = 0.0
     measured_energy = 0.0
     total_frames = 0
+    per_sequence_ms: list[list[float]] = []
+    use_cuda_events = device.type == 'cuda'
     with torch.no_grad():
         for vi, path in enumerate(paths):
             _, y, mask, sens, target = prepare_volume(path, cfg, device, epoch=None)
             t = int(y.shape[1])
             if t < 1:
                 continue
-            x_pred = model.forward_sequence(y, mask, sens, sequence_id=vi)
+            frame_inputs = [
+                (y[:, ti].contiguous(), mask[:, ti].contiguous(), sens[:, ti].contiguous())
+                for ti in range(t)
+            ]
+            state = None
+            frames = []
+            times_ms: list[float] = []
+            for ti, (yf, mf, sf) in enumerate(frame_inputs):
+                if use_cuda_events:
+                    start_ev = torch.cuda.Event(enable_timing=True)
+                    end_ev = torch.cuda.Event(enable_timing=True)
+                    start_ev.record()
+                    x_t, state = model.step(
+                        yf, mf, sf, state=state, frame_id=ti, valid=True, sequence_id=vi,
+                    )
+                    end_ev.record()
+                    torch.cuda.synchronize(device)
+                    ms = float(start_ev.elapsed_time(end_ev))
+                else:
+                    t0 = time.perf_counter()
+                    x_t, state = model.step(
+                        yf, mf, sf, state=state, frame_id=ti, valid=True, sequence_id=vi,
+                    )
+                    ms = (time.perf_counter() - t0) * 1000.0
+                times_ms.append(ms)
+                frames.append(x_t)
+            x_pred = torch.stack(frames, dim=1)
+            per_sequence_ms.append(times_ms)
             metrics = summarize_metrics(x_pred, target)
             loss_parts = streaming_chm_loss(
                 x_pred, target, y, mask, sens,
@@ -153,6 +201,11 @@ def _validate(model, paths: list[Path], cfg: dict, device: torch.device) -> dict
             total_frames += t
     out = {k: v / max(total_frames, 1) for k, v in sums.items()}
     out['kspace_residual'] = residual_energy / (measured_energy + 1e-12)
+    if per_sequence_ms:
+        timing = summarize_timing(per_sequence_ms)
+        out['avg_frame_inference_ms'] = timing['avg_frame_inference_ms']
+        out['first_frame_ms'] = timing['first_frame_ms']
+        out['steady_frame_ms'] = timing['steady_frame_ms']
     return out
 
 
@@ -239,6 +292,10 @@ def run_train(cfg: dict) -> int:
         epoch_loss_sums = {'l1_loss': 0.0, 'ssim_loss': 0.0, 'dc_loss': 0.0, 'total_loss': 0.0}
         epoch_residual_energy = 0.0
         epoch_measured_energy = 0.0
+        epoch_lin_res_sum = 0.0
+        epoch_gate_mean_sum = 0.0
+        epoch_gate_std_sum = 0.0
+        epoch_gate_frames = 0
         epoch_frames = 0
         grad_norm_sum = 0.0
         grad_norm_max = 0.0
@@ -255,10 +312,15 @@ def run_train(cfg: dict) -> int:
             vol_loss_sums = {'l1_loss': 0.0, 'ssim_loss': 0.0, 'dc_loss': 0.0, 'total_loss': 0.0}
             vol_residual_energy = 0.0
             vol_measured_energy = 0.0
+            vol_lin_res_sum = 0.0
+            vol_gate_mean_sum = 0.0
+            vol_gate_std_sum = 0.0
+            vol_gate_frames = 0
             for ti in range(t):
-                x_t, state = model.step(
+                x_t, state, step_diag = model.step(
                     y[:, ti], mask[:, ti], sens[:, ti], state=state,
                     frame_id=ti, valid=True, sequence_id=0,
+                    return_diagnostics=True,
                 )
                 loss_parts = streaming_chm_loss(
                     x_t, target[:, ti], y[:, ti], mask[:, ti], sens[:, ti],
@@ -279,6 +341,11 @@ def run_train(cfg: dict) -> int:
                     vol_loss_sums[k] += float(loss_parts[k].detach().item())
                 vol_residual_energy += float(loss_parts['residual_energy'].item())
                 vol_measured_energy += float(loss_parts['measured_energy'].item())
+                vol_lin_res_sum += float(step_diag['linear_system_relative_residual_mean'])
+                if step_diag['gate_mean'] is not None:
+                    vol_gate_mean_sum += float(step_diag['gate_mean'])
+                    vol_gate_std_sum += float(step_diag['gate_std'])
+                    vol_gate_frames += 1
                 epoch_frames += 1
 
             lr_used = float(optimizer.param_groups[0]['lr'])
@@ -298,7 +365,11 @@ def run_train(cfg: dict) -> int:
                 epoch_loss_sums[k] += vol_loss_sums[k]
             epoch_residual_energy += vol_residual_energy
             epoch_measured_energy += vol_measured_energy
-            gate_alpha = [float(chm.alpha.detach().cpu()) for chm in model.chms] if model.chms is not None else []
+            epoch_lin_res_sum += vol_lin_res_sum
+            epoch_gate_mean_sum += vol_gate_mean_sum
+            epoch_gate_std_sum += vol_gate_std_sum
+            epoch_gate_frames += vol_gate_frames
+            gate_alpha, alpha_mean, alpha_std = _alpha_stats(model)
             vol_record = {
                 'type': 'volume',
                 'epoch': epoch + 1,
@@ -312,20 +383,31 @@ def run_train(cfg: dict) -> int:
                 'dc_loss': vol_loss_sums['dc_loss'] / t,
                 'total_loss': vol_loss_sums['total_loss'] / t,
                 'kspace_residual': vol_residual_energy / (vol_measured_energy + 1e-12),
+                'linear_system_relative_residual': vol_lin_res_sum / t,
                 'grad_norm_before_clip': grad_norm,
                 'grad_clip': grad_clip,
                 'grad_clip_ratio': clip_ratio,
                 'gate_alpha': gate_alpha,
+                'alpha_mean': alpha_mean,
+                'alpha_std': alpha_std,
+                'gate_mean': (vol_gate_mean_sum / vol_gate_frames) if vol_gate_frames else None,
+                'gate_std': (vol_gate_std_sum / vol_gate_frames) if vol_gate_frames else None,
             }
             with open(log_path, 'a', encoding='utf-8') as f:
                 f.write(json.dumps(vol_record, ensure_ascii=False) + '\n')
             if (vi + 1) % log_every == 0:
+                gate_str = (
+                    f" gate_mean={vol_record['gate_mean']:.4f} gate_std={vol_record['gate_std']:.4f}"
+                    if vol_record['gate_mean'] is not None else ''
+                )
                 print(
                     f'[train] epoch={epoch + 1}/{epochs} vol={volume_id} frames={t} '
                     f'step={global_step} lr={lr_used:.3e} '
                     f'l1={vol_record["l1_loss"]:.5f} ssim={vol_record["ssim_loss"]:.5f} '
                     f'dc={vol_record["dc_loss"]:.5e} total={vol_record["total_loss"]:.5f} '
-                    f'grad_norm={grad_norm:.4f} clip_ratio={clip_ratio:.4f}',
+                    f'kspace_res={vol_record["kspace_residual"]:.4e} '
+                    f'lin_res={vol_record["linear_system_relative_residual"]:.3e} '
+                    f'grad_norm={grad_norm:.4f} clip_ratio={clip_ratio:.4f}{gate_str}',
                     flush=True,
                 )
 
@@ -333,6 +415,7 @@ def run_train(cfg: dict) -> int:
             k: v / max(epoch_frames, 1) for k, v in epoch_loss_sums.items()
         }
         train_metrics['kspace_residual'] = epoch_residual_energy / (epoch_measured_energy + 1e-12)
+        train_metrics['linear_system_relative_residual'] = epoch_lin_res_sum / max(epoch_frames, 1)
 
         val_metrics = _validate(model, val_paths, cfg, device) if val_paths else {}
         new_best_psnr = False
@@ -348,7 +431,7 @@ def run_train(cfg: dict) -> int:
                 best_ssim = val_ssim
                 new_best_ssim = True
 
-        gate_alpha = [float(chm.alpha.detach().cpu()) for chm in model.chms] if model.chms is not None else []
+        gate_alpha, alpha_mean, alpha_std = _alpha_stats(model)
         epoch_record = {
             'type': 'epoch',
             'epoch': epoch + 1,
@@ -360,17 +443,23 @@ def run_train(cfg: dict) -> int:
             'train_dc_loss': train_metrics['dc_loss'],
             'train_total_loss': train_metrics['total_loss'],
             'train_kspace_residual': train_metrics['kspace_residual'],
+            'train_linear_system_relative_residual': train_metrics['linear_system_relative_residual'],
             'train_frames': epoch_frames,
             'train_volumes': len(order),
             'train_grad_norm_mean': grad_norm_sum / max(len(order), 1),
             'train_grad_norm_max': grad_norm_max,
             'train_grad_clip_ratio_mean': clip_ratio_sum / max(len(order), 1),
             'gate_alpha': gate_alpha,
+            'alpha_mean': alpha_mean,
+            'alpha_std': alpha_std,
+            'gate_mean': (epoch_gate_mean_sum / epoch_gate_frames) if epoch_gate_frames else None,
+            'gate_std': (epoch_gate_std_sum / epoch_gate_frames) if epoch_gate_frames else None,
+            'avg_frame_inference_ms': val_metrics.get('avg_frame_inference_ms'),
             'scheduler': sched_info,
             'epoch_seconds': round(time.perf_counter() - t_epoch, 2),
             'best_psnr': best_psnr,
             'best_ssim': best_ssim,
-            **{f'val_{k}': float(v) for k, v in val_metrics.items()},
+            **{f'val_{k}': (None if v is None else float(v)) for k, v in val_metrics.items()},
         }
         print('[epoch]', json.dumps(epoch_record, ensure_ascii=False), flush=True)
         with open(log_path, 'a', encoding='utf-8') as f:

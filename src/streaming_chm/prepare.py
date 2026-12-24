@@ -13,7 +13,7 @@ from .data import (
 )
 
 
-def prepare_tensors(sample, cfg: dict, device: torch.device, epoch: int | None = None):
+def prepare_tensors(sample, cfg: dict, device: torch.device, epoch: int | None = None, verbose: bool = False):
     """Turn a loaded volume into model inputs with B=1 batch dimension.
 
     Only the current frame's measured data (GRO mask * k-space) and coil
@@ -35,6 +35,7 @@ def prepare_tensors(sample, cfg: dict, device: torch.device, epoch: int | None =
         calib_lines=data_cfg.get('calib_lines', 16),
         smooth_sigma=float(data_cfg.get('sens_smooth_sigma', 2.0)),
         sens_eps=float(data_cfg.get('sens_eps', 1e-6)),
+        verbose=verbose,
     )
     return y, mask, sens, target
 

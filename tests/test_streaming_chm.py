@@ -11,14 +11,17 @@ import json
 import math
 import sys
 import tempfile
+import types
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 import h5py
 import numpy as np
 import torch
 import torch.nn.functional as F
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / 'src'
@@ -32,17 +35,18 @@ from streaming_chm.chm import (
     CausalHistoryModel, LocalStateAlign, TemporalRouter, _local_candidate_index, _pad_and_patch,
 )
 from streaming_chm.config import (
-    CHECKPOINT_FORMAT, build_model, load_checkpoint, load_config, parse_override_value, resolve_split,
-    validate_config,
+    CHECKPOINT_FORMAT, DATA_DEFAULTS, MODEL_DEFAULTS, TRAINER_DEFAULTS,
+    build_model, load_checkpoint, load_config, parse_override_value, resolve_split, validate_config,
 )
 from streaming_chm.data import (
     acs_coverage, cg_diagnostic, data_check, estimate_sens_from_kspace, full_sampling_diagnostics,
-    generate_gro_mask, load_volume, mask_seed_for_volume, no_learning_cg_reconstruct, prepare_dataset,
-    prepare_observed_data, sensitivity_normalization_stats, split_filenames_exact, split_volume_files,
-    zero_filled_reconstruction,
+    generate_gro_mask, load_split_manifest, load_volume, mask_seed_for_volume, no_learning_cg_reconstruct,
+    prepare_dataset, prepare_observed_data, sensitivity_normalization_stats, split_filenames_exact,
+    split_volume_files, zero_filled_reconstruction,
 )
 from streaming_chm.evaluation import run_evaluate, summarize_timing
-from streaming_chm.fft_sense import fft2c, ifft2c, sense_adjoint, sense_forward
+from streaming_chm.fft_sense import acs_sampling_coverage, fft2c, ifft2c, sense_adjoint, sense_forward
+from streaming_chm.gro import GRO, GROParam, GROMaskFunc
 from streaming_chm.history import FrameHistory, StreamingState
 from streaming_chm.losses import (
     kspace_residual_terms, magnitude_l1_loss, per_frame_dc_loss, per_frame_dc_terms,
@@ -257,6 +261,107 @@ class TestConfigAndParser(unittest.TestCase):
             '--output', 'runs/streaming_chm/infer_metrics.json',
         ])
         self.assertEqual(a.save_preds, 'runs/streaming_chm/infer_preds')
+
+    def test_yaml_defaults_exactly_match_python_defaults(self):
+        raw = yaml.safe_load(CONFIG_FILE.read_text(encoding='utf-8'))
+        self.assertEqual(set(raw.keys()), {'data', 'model', 'trainer'})
+        self.assertEqual(raw['data'], DATA_DEFAULTS)
+        self.assertEqual(raw['model'], MODEL_DEFAULTS)
+        self.assertEqual(raw['trainer'], TRAINER_DEFAULTS)
+        self.assertEqual(load_config(CONFIG_FILE), validate_config({}))
+        # Explicitly lock the Phase-1 non-drift fields.
+        self.assertEqual(raw['model']['cg_iterations'], 5)
+        self.assertEqual(raw['model']['patch_size'], 3)
+        self.assertEqual(raw['model']['topk'], 3)
+        self.assertAlmostEqual(raw['trainer']['lr'], 3e-4)
+        self.assertAlmostEqual(raw['trainer']['weight_decay'], 1e-4)
+        self.assertEqual(raw['data']['calib_lines'], 16)
+        self.assertEqual(raw['data']['acceleration'], 8)
+        self.assertEqual(raw['model']['input_channels'], 1)
+
+    def test_five_entrypoint_main_maps_cli_to_config_and_kwargs(self):
+        import check_streaming_chm
+        import evaluate_streaming_chm
+        import infer_streaming_chm
+        import prepare_streaming_chm
+        import train_streaming_chm
+
+        captured = {}
+
+        def fake_prepare(cfg, **kwargs):
+            captured['prepare'] = (cfg, kwargs)
+            return 0
+
+        def fake_check(cfg, file=None):
+            captured['check'] = (cfg, file)
+            return 0
+
+        def fake_train(cfg):
+            captured['train'] = cfg
+            return 0
+
+        def fake_eval(cfg, **kwargs):
+            captured.setdefault('eval_calls', []).append((cfg, kwargs))
+            return 0
+
+        with mock.patch.object(prepare_streaming_chm, 'run_prepare', fake_prepare), \
+                mock.patch.object(check_streaming_chm, 'run_check', fake_check), \
+                mock.patch.object(train_streaming_chm, 'run_train', fake_train), \
+                mock.patch.object(evaluate_streaming_chm, 'run_evaluate', fake_eval), \
+                mock.patch.object(infer_streaming_chm, 'run_evaluate', fake_eval):
+            self.assertEqual(prepare_streaming_chm.main([
+                '--config', str(CONFIG_FILE), '--data-root', 'custom_root',
+                '--set', 'data.calib_lines=16', '--manifest', 'splits/custom.json', '--no-input-check',
+            ]), 0)
+            cfg_p, kw_p = captured['prepare']
+            self.assertEqual(cfg_p['data']['root'], 'custom_root')
+            self.assertEqual(cfg_p['data']['calib_lines'], 16)
+            self.assertEqual(kw_p['manifest'], 'splits/custom.json')
+            self.assertFalse(kw_p['force'])
+            self.assertTrue(kw_p['no_input_check'])
+
+            self.assertEqual(check_streaming_chm.main([
+                '--config', str(CONFIG_FILE), '--device', 'cpu', '--file', 'some.h5',
+            ]), 0)
+            cfg_c, file_c = captured['check']
+            self.assertEqual(cfg_c['trainer']['device'], 'cpu')
+            self.assertEqual(file_c, 'some.h5')
+
+            self.assertEqual(train_streaming_chm.main([
+                '--config', str(CONFIG_FILE), '--device', 'cpu', '--set', 'model.use_chm=false',
+                '--output-dir', 'runs/no_chm_cli', '--epochs', '3', '--lr', '1e-4',
+                '--lambda-dc', '0.05', '--resume', 'ckpt_last.pt',
+            ]), 0)
+            cfg_t = captured['train']
+            self.assertEqual(cfg_t['trainer']['device'], 'cpu')
+            self.assertFalse(cfg_t['model']['use_chm'])
+            self.assertEqual(cfg_t['trainer']['output_dir'], 'runs/no_chm_cli')
+            self.assertEqual(cfg_t['trainer']['epochs'], 3)
+            self.assertAlmostEqual(cfg_t['trainer']['lr'], 1e-4)
+            self.assertAlmostEqual(cfg_t['trainer']['lambda_dc'], 0.05)
+            self.assertEqual(cfg_t['trainer']['resume'], 'ckpt_last.pt')
+
+            self.assertEqual(evaluate_streaming_chm.main([
+                '--config', str(CONFIG_FILE), '--checkpoint', 'best_psnr.pt', '--split', 'test',
+                '--device', 'cpu', '--data-root', 'eval_root', '--max-volumes', '2', '--output', 'ev.json',
+            ]), 0)
+            cfg_e, kw_e = captured['eval_calls'][-1]
+            self.assertEqual(kw_e['checkpoint'], 'best_psnr.pt')
+            self.assertEqual(kw_e['split'], 'test')
+            self.assertEqual(kw_e['max_volumes'], 2)
+            self.assertEqual(kw_e['output'], 'ev.json')
+            self.assertEqual(cfg_e['trainer']['device'], 'cpu')
+            self.assertEqual(cfg_e['data']['root'], 'eval_root')
+
+            self.assertEqual(infer_streaming_chm.main([
+                '--checkpoint', 'best_psnr.pt', '--split', 'val', '--device', 'cpu',
+                '--save-preds', 'pred_dir', '--output', 'inf.json',
+            ]), 0)
+            cfg_i, kw_i = captured['eval_calls'][-1]
+            self.assertEqual(kw_i['checkpoint'], 'best_psnr.pt')
+            self.assertEqual(kw_i['save_preds'], 'pred_dir')
+            self.assertEqual(kw_i['output'], 'inf.json')
+            self.assertEqual(cfg_i['trainer']['device'], 'cpu')
 
 
 class TestUnetAndModel(unittest.TestCase):
@@ -632,6 +737,303 @@ class TestOperatorsCgAndDiagnostics(unittest.TestCase):
             self.assertTrue(torch.allclose(out_a[:, :2], out_b[:, :2], atol=1e-5, rtol=1e-5))
             self.assertFalse(torch.allclose(out_a[:, 2], out_b[:, 2], atol=1e-5, rtol=1e-5))
             self.assertTrue(torch.isfinite(sample.target_mag).all())
+
+
+class TestPhase1MaskSensAndGradientChecks(unittest.TestCase):
+    def test_gro_and_mask_func_outputs_strictly_binary(self):
+        # E=2 accumulates kk=2 and kk=1 into samp before exit binarization.
+        s_e2 = GRO(GROParam(PE=64, FR=6, n=8, E=2), offset=0.37)
+        self.assertEqual(s_e2.shape, (64, 6, 2))
+        self.assertTrue(np.all((s_e2 == 0.0) | (s_e2 == 1.0)))
+        pe, fr, s_e2_tuple = GRO(GROParam(PE=64, FR=6, n=8, E=2), offset=0.37, return_indices=True)
+        self.assertEqual(pe.shape, (48, 2))
+        self.assertEqual(fr.shape, (48, 1))
+        self.assertTrue(np.array_equal(s_e2, s_e2_tuple))
+
+        # Synthetic collisions (>1) and uint8-wrap value (256) must become 1, never 0 or 2.
+        fake_samp = np.zeros((64, 4, 1), dtype=np.float64)
+        fake_samp[10, 0, 0] = 2.0
+        fake_samp[20, 0, 0] = 256.0
+        fake_samp[30, 0, 0] = 3.0
+        fake_samp[11, 1, 0] = 2.0
+        with mock.patch('streaming_chm.gro.GRO', return_value=fake_samp):
+            m = generate_gro_mask(4, 8, 64, acceleration=8, seed=123, augment=True)
+            self.assertEqual(m.dtype, torch.float32)
+            self.assertEqual(set(torch.unique(m).tolist()), {0.0, 1.0})
+            row0 = m[0, 0, 0]
+            self.assertEqual(int(row0.sum()), 3)
+            self.assertEqual(float(row0[10]), 1.0)
+            self.assertEqual(float(row0[20]), 1.0)
+            self.assertEqual(float(row0[30]), 1.0)
+            self.assertEqual(int(m[1, 0, 0].sum()), 1)
+
+            mf = GROMaskFunc(accelerations=[8])
+            u8 = mf(4, 64, seed=123, augment=True)
+            self.assertEqual(u8.dtype, np.uint8)
+            self.assertTrue(np.all(np.isin(u8, [0, 1])))
+            self.assertEqual(int(u8[0].sum()), 3)
+            raw2d = mf.generate_mask(4, 64, 8)
+            self.assertEqual(raw2d.dtype, np.float32)
+            self.assertTrue(np.all(np.isin(raw2d, [0.0, 1.0])))
+
+    def test_train_val_test_masks_binary_budget_and_actual_acceleration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'data'
+            root.mkdir()
+            for i in range(3):
+                _write_consistent_h5(root / f'vol_{i}.h5', seed=100 + i, t=5, c=2, h=32, w=64)
+            manifest = Path(tmp) / 'splits' / 'split_manifest.json'
+            prepare_dataset(root, manifest, seed=42, acceleration=8, calib_lines=16, smooth_sigma=2.0)
+            loaded = load_split_manifest(manifest, root)
+            for split in ('train', 'val', 'test'):
+                self.assertEqual(len(loaded[split]), 1)
+                for path in loaded[split]:
+                    sample = load_volume(path)
+                    epochs = [0, 1] if split == 'train' else [None]
+                    epochs.append(None)  # fixed val/test-style mask also checked on train files
+                    for ep in epochs:
+                        seed = mask_seed_for_volume(42, sample.volume_id, epoch=ep)
+                        m = generate_gro_mask(5, 32, 64, acceleration=8, seed=seed)
+                        self.assertEqual(m.dtype, torch.float32)
+                        self.assertEqual(m.shape, (5, 1, 32, 64))
+                        self.assertTrue(torch.isfinite(m).all())
+                        self.assertGreaterEqual(float(m.min()), 0.0)
+                        self.assertLessEqual(float(m.max()), 1.0)
+                        self.assertTrue(set(torch.unique(m).tolist()).issubset({0.0, 1.0}))
+                        self.assertTrue(torch.equal(m, (m > 0).float()))
+                        lines_pf = (m[:, 0, 0, :] > 0).sum(dim=-1)
+                        # Sampling budget preserved: round(64 / 8) = 8 lines per frame.
+                        self.assertTrue(torch.all(lines_pf == 8))
+                        total_lines = 64 * 5
+                        sampled_lines = int(lines_pf.sum())
+                        actual_r = total_lines / sampled_lines
+                        print(
+                            f'[test-mask] split={split} epoch={ep} unique={sorted(set(torch.unique(m).tolist()))} '
+                            f'total_lines={total_lines} sampled_lines={sampled_lines} '
+                            f'actual_R(total/sampled)={actual_r:.4f} nominal_R=8',
+                            flush=True,
+                        )
+                        self.assertAlmostEqual(actual_r, 8.0, places=6)
+
+        # Also verify real split manifest masks when dataset is present locally.
+        cfg = load_config(CONFIG_FILE)
+        try:
+            real_splits = resolve_split(cfg)
+        except (FileNotFoundError, ValueError):
+            real_splits = None
+        if real_splits and all(len(real_splits[k]) > 0 for k in ('train', 'val', 'test')):
+            for split in ('train', 'val', 'test'):
+                path = real_splits[split][0]
+                sample = load_volume(path, max_frames=4)
+                t, _, h, w = sample.kspace.shape
+                ep = 0 if split == 'train' else None
+                seed = mask_seed_for_volume(int(cfg['data']['mask_seed']), sample.volume_id, epoch=ep)
+                m = generate_gro_mask(t, h, w, acceleration=8, seed=seed)
+                self.assertEqual(m.dtype, torch.float32)
+                self.assertTrue(set(torch.unique(m).tolist()).issubset({0.0, 1.0}))
+                lines_pf = (m[:, 0, 0, :] > 0).sum(dim=-1)
+                total_lines = int(w * t)
+                sampled_lines = int(lines_pf.sum())
+                print(
+                    f'[test-mask-real] split={split} volume={sample.volume_id} '
+                    f'total_lines={total_lines} sampled_lines={sampled_lines} '
+                    f'actual_R(total/sampled)={total_lines / sampled_lines:.4f}',
+                    flush=True,
+                )
+
+    def test_sens_rss_after_smoothing_scale_equivariance_and_verbose_acs(self):
+        y = _rand_complex((3, 4, 32, 64), seed=101)
+        mask = generate_gro_mask(3, 32, 64, acceleration=8, seed=17).to(DEVICE)
+        mask_before = mask.clone()
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            sens = estimate_sens_from_kspace(y, mask, calib_lines=16, smooth_sigma=2.0, eps=1e-6, verbose=True)
+        out = buf.getvalue()
+        self.assertIn('[acs_coverage][estimate_sens_from_kspace]', out)
+        self.assertIn('coverage_per_frame=', out)
+        self.assertIn('actual_R(total/sampled)=', out)
+
+        # Verbose=False (training default) prints nothing.
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            sens_quiet = estimate_sens_from_kspace(y, mask, calib_lines=16, smooth_sigma=2.0, eps=1e-6)
+        self.assertEqual(buf2.getvalue(), '')
+        self.assertTrue(torch.allclose(sens, sens_quiet, atol=1e-6))
+
+        # Coverage matches manual count of central 16 lines; mask not modified/expanded.
+        cov = acs_sampling_coverage(mask, calib_lines=16)
+        w = mask.shape[-1]
+        start = (w - 16) // 2
+        manual = mask[:, 0, 0, start:start + 16].mean(dim=-1).cpu()
+        self.assertTrue(torch.allclose(torch.tensor(cov['coverage_per_frame']), manual, atol=1e-6))
+        self.assertTrue(torch.equal(mask, mask_before))
+        self.assertEqual(cov['sampled_lines'], sum(cov['measured_lines_per_frame']))
+        self.assertAlmostEqual(
+            cov['actual_acceleration_total_over_sampled'],
+            cov['total_lines'] / cov['sampled_lines'], places=6,
+        )
+
+        # Post-smoothing RSS normalization: unit RSS on signal pixels, no NaN/Inf.
+        rss = sens.abs().square().sum(dim=-3).sqrt()
+        self.assertTrue(torch.isfinite(sens.real).all() and torch.isfinite(sens.imag).all())
+        self.assertLessEqual(float(rss.max()), 1.0 + 1e-5)
+        self.assertGreater(float(rss.min()), 0.999)
+        self.assertTrue(torch.allclose(rss, torch.ones_like(rss), atol=1e-4))
+        stats = sensitivity_normalization_stats(sens)
+        self.assertLess(abs(stats['rss_mean'] - 1.0), 1e-5)
+        self.assertLess(stats['rss_std'], 1e-4)
+
+        # Scale equivariance and binary-mask robustness.
+        sens_c = estimate_sens_from_kspace(y * 3.7, mask, calib_lines=16, smooth_sigma=2.0)
+        self.assertTrue(torch.allclose(sens_c, sens, atol=1e-4, rtol=1e-4))
+        sens_2m = estimate_sens_from_kspace(y, 2.0 * mask, calib_lines=16, smooth_sigma=2.0)
+        self.assertTrue(torch.allclose(sens_2m, sens, atol=1e-5, rtol=1e-5))
+        y1, _ = prepare_observed_data(y, mask, calib_lines=16)
+        y2, _ = prepare_observed_data(y, 2.0 * mask, calib_lines=16)
+        self.assertTrue(torch.equal(y1, y2))
+
+        # Zero-denominator safety on identically zero k-space.
+        sens_zero = estimate_sens_from_kspace(torch.zeros_like(y), mask, calib_lines=16, smooth_sigma=2.0)
+        self.assertTrue(torch.isfinite(sens_zero).all())
+        self.assertTrue(torch.equal(sens_zero, torch.zeros_like(sens_zero)))
+
+    def test_fixed_lambda_constant_and_complex_forward_backward_gradient_checks(self):
+        model = _small_model(num_cascades=2, cg_iterations=3)
+        self.assertEqual(CG_LAMBDA, 0.1)
+        self.assertEqual(model.cg_lambda, 0.1)
+        self.assertIsInstance(model.cg_lambda, float)
+        self.assertFalse(isinstance(model.cg_lambda, (torch.Tensor, torch.nn.Parameter)))
+        for name, _ in model.named_parameters():
+            self.assertNotIn('lambda', name.lower())
+            self.assertNotIn('rho', name.lower())
+
+        # End-to-end complex forward/backward w.r.t. real and imaginary parts of y.
+        gen = torch.Generator().manual_seed(202)
+        re = torch.randn((1, 2, 32, 32), generator=gen).to(DEVICE).detach().requires_grad_(True)
+        im = torch.randn((1, 2, 32, 32), generator=gen).to(DEVICE).detach().requires_grad_(True)
+        y_in = torch.complex(re, im)
+        mask = generate_gro_mask(1, 32, 32, acceleration=4, seed=3).to(DEVICE)
+        sens = torch.ones((1, 2, 32, 32), dtype=torch.complex64, device=DEVICE) / math.sqrt(2.0)
+        x_out, _ = model.step(y_in, mask, sens, state=None, frame_id=0, valid=True, sequence_id=0)
+        loss = x_out.abs().mean()
+        self.assertIsNotNone(loss.grad_fn)
+        loss.backward()
+        self.assertIsNotNone(re.grad)
+        self.assertIsNotNone(im.grad)
+        self.assertTrue(torch.isfinite(re.grad).all() and torch.isfinite(im.grad).all())
+        self.assertGreater(float(re.grad.abs().sum() + im.grad.abs().sum()), 0.0)
+
+        # CG forward/backward gradient check through SENSE normal operator.
+        sens2 = _rand_complex((1, 2, 16, 16), seed=203)
+        m2 = (generate_gro_mask(1, 16, 16, acceleration=2, seed=5).to(DEVICE) > 0).float()
+        lam = 0.1
+
+        def normal_op(v):
+            return sense_adjoint(sense_forward(v, sens2, m2), sens2, m2) + lam * v
+
+        def cg_loss(y_rhs):
+            sol = complex_cg(normal_op, rhs=y_rhs, x0=torch.zeros_like(y_rhs), steps=5)
+            return sol.abs().square().mean()
+
+        yr = torch.randn((1, 16, 16), generator=gen).to(DEVICE).detach().requires_grad_(True)
+        yi = torch.randn((1, 16, 16), generator=gen).to(DEVICE).detach().requires_grad_(True)
+        loss_cg = cg_loss(torch.complex(yr, yi))
+        loss_cg.backward()
+        self.assertTrue(torch.isfinite(yr.grad).all() and torch.isfinite(yi.grad).all())
+
+        delta = 1e-3
+        d_dir = torch.randn((1, 16, 16), generator=gen).to(DEVICE)
+        with torch.no_grad():
+            l_plus = cg_loss(torch.complex(yr.detach() + delta * d_dir, yi.detach()))
+            l_minus = cg_loss(torch.complex(yr.detach() - delta * d_dir, yi.detach()))
+        fd = float((l_plus - l_minus) / (2.0 * delta))
+        analytic = float((yr.grad.detach() * d_dir).sum())
+        self.assertTrue(math.isclose(fd, analytic, rel_tol=5e-2, abs_tol=1e-3),
+                        msg=f'CG grad mismatch: fd={fd} analytic={analytic}')
+
+        # Lambda directional gradient check (local variable only; model lambda stays fixed 0.1).
+        x0_c = _rand_complex((1, 16, 16), seed=204)
+        rhs_c = _rand_complex((1, 16, 16), seed=205)
+        lam_var = torch.tensor(0.1, device=DEVICE, dtype=torch.float32, requires_grad=True)
+
+        def lam_loss(lval):
+            op_l = lambda v: sense_adjoint(sense_forward(v, sens2, m2), sens2, m2) + lval * v
+            sol = complex_cg(op_l, rhs=rhs_c, x0=x0_c, steps=5)
+            return sol.abs().square().mean()
+
+        loss_l = lam_loss(lam_var)
+        loss_l.backward()
+        self.assertIsNotNone(lam_var.grad)
+        self.assertTrue(torch.isfinite(lam_var.grad).all())
+        self.assertNotAlmostEqual(float(lam_var.grad), 0.0, places=6)
+        with torch.no_grad():
+            l_l_plus = lam_loss(torch.tensor(0.1 + 1e-3, device=DEVICE, dtype=torch.float32))
+            l_l_minus = lam_loss(torch.tensor(0.1 - 1e-3, device=DEVICE, dtype=torch.float32))
+        fd_lam = float((l_l_plus - l_l_minus) / 2e-3)
+        self.assertTrue(math.isclose(fd_lam, float(lam_var.grad), rel_tol=5e-2, abs_tol=1e-3),
+                        msg=f'lambda grad mismatch: fd={fd_lam} autograd={float(lam_var.grad)}')
+        # Model constant untouched.
+        self.assertEqual(model.cg_lambda, 0.1)
+        self.assertEqual(CG_LAMBDA, 0.1)
+
+    def test_causality_default_spec_and_step_diagnostics(self):
+        model = _small_model(num_cascades=2, cg_iterations=2).eval()
+        t, c, h, w = 4, 2, 32, 64
+        full_k = _rand_complex((t, c, h, w), seed=301)
+        target_mag = full_k.abs().sum(dim=1)
+        sample = types.SimpleNamespace(kspace=full_k, target_mag=target_mag, volume_id='causal_spec_vol')
+        cfg = load_config(CONFIG_FILE, [
+            'data.acceleration=8', 'data.calib_lines=16', 'data.sens_smooth_sigma=2.0',
+            'data.max_frames=4',
+        ])
+        y1, m1, s1, target1 = prepare_tensors(sample, cfg, DEVICE, epoch=None)
+        # Verify y support is a subset of mask support and mask is binary {0,1}.
+        self.assertTrue(set(torch.unique(m1).tolist()).issubset({0.0, 1.0}))
+        unmeasured = ~(m1.bool().expand_as(y1))
+        self.assertTrue(torch.all(y1[unmeasured] == 0))
+
+        full_k2 = full_k.clone()
+        full_k2[3] = full_k2[3] * -3.0 + _rand_complex((c, h, w), seed=302) * 10.0
+        # Perturb unmeasured entries of earlier frames too.
+        sub_k = full_k2[:3]
+        unm_early = unmeasured[0, :3]
+        sub_k[unm_early] = sub_k[unm_early] + 100.0
+        sample2 = types.SimpleNamespace(kspace=full_k2, target_mag=target_mag, volume_id='causal_spec_vol')
+        y2, m2, s2, _ = prepare_tensors(sample2, cfg, DEVICE, epoch=None)
+        self.assertTrue(torch.equal(m1, m2))
+        self.assertTrue(torch.allclose(y1[:, :3], y2[:, :3], atol=1e-6))
+        self.assertTrue(torch.allclose(s1[:, :3], s2[:, :3], atol=1e-6))
+        with torch.no_grad():
+            out1 = model.forward_sequence(y1, m1, s1, sequence_id=9)
+            out2 = model.forward_sequence(y2, m2, s2, sequence_id=9)
+        self.assertTrue(torch.allclose(out1[:, :3], out2[:, :3], atol=1e-5, rtol=1e-5))
+        self.assertFalse(torch.allclose(out1[:, 3], out2[:, 3], atol=1e-5, rtol=1e-5))
+
+        # Step diagnostics: default 2-tuple unchanged; frame 0 gate None, frame 1 gate stats present.
+        y_s, m_s, s_s = _make_sequence(t=2, c=2, h=32, w=32, seed=55)
+        out_pair = model.step(y_s[:, 0], m_s[:, 0], s_s[:, 0], state=None, frame_id=0)
+        self.assertEqual(len(out_pair), 2)
+        x0, st0, d0 = model.step(
+            y_s[:, 0], m_s[:, 0], s_s[:, 0], state=None, frame_id=0, return_diagnostics=True,
+        )
+        self.assertTrue(torch.equal(x0, out_pair[0]))
+        self.assertIsNone(d0['gate_mean'])
+        self.assertIsNone(d0['gate_std'])
+        self.assertAlmostEqual(d0['alpha_mean'], 0.01, places=6)
+        self.assertAlmostEqual(d0['alpha_std'], 0.0, places=7)
+        self.assertEqual(d0['linear_system_relative_residual'].shape, (1,))
+        self.assertTrue(torch.isfinite(d0['linear_system_relative_residual']).all())
+
+        _, st1, d1 = model.step(
+            y_s[:, 1], m_s[:, 1], s_s[:, 1], state=st0, frame_id=1, return_diagnostics=True,
+        )
+        self.assertIsNotNone(d1['gate_mean'])
+        self.assertIsNotNone(d1['gate_std'])
+        self.assertTrue(0.0 <= d1['gate_mean'] <= 1.0)
+        self.assertTrue(0.0 <= d1['gate_std'] <= 0.5)
+        self.assertTrue(math.isfinite(d1['linear_system_relative_residual_mean']))
+        self.assertTrue(0.0 <= d1['linear_system_relative_residual_mean'] < 1.0)
 
 
 class TestCHM(unittest.TestCase):
@@ -1229,19 +1631,29 @@ class TestLossesMetricsAndTraining(unittest.TestCase):
             for r in vol_records:
                 for key in ('epoch', 'volume_id', 'frames', 'global_step', 'lr', 'l1_loss', 'ssim_loss',
                             'dc_loss', 'total_loss', 'kspace_residual', 'grad_norm_before_clip',
-                            'grad_clip_ratio', 'gate_alpha'):
+                            'grad_clip_ratio', 'gate_alpha', 'linear_system_relative_residual',
+                            'alpha_mean', 'alpha_std', 'gate_mean', 'gate_std'):
                     self.assertIn(key, r)
                 self.assertEqual(len(r['gate_alpha']), 2)
+                for num_key in ('kspace_residual', 'grad_norm_before_clip', 'grad_clip_ratio',
+                                'linear_system_relative_residual', 'alpha_mean', 'alpha_std',
+                                'gate_mean', 'gate_std'):
+                    self.assertTrue(math.isfinite(float(r[num_key])), num_key)
+                self.assertTrue(0.0 <= r['gate_mean'] <= 1.0)
+                self.assertTrue(0.0 <= r['gate_std'] <= 0.5)
             for r in epoch_records:
                 for key in ('epoch', 'global_step', 'lr', 'train_l1_loss', 'train_ssim_loss',
                             'train_dc_loss', 'train_total_loss', 'train_kspace_residual',
                             'train_grad_norm_mean', 'train_grad_norm_max', 'train_grad_clip_ratio_mean',
                             'gate_alpha', 'val_psnr', 'val_ssim', 'val_nrmse', 'val_l1_loss',
                             'val_ssim_loss', 'val_dc_loss', 'val_total_loss', 'val_kspace_residual',
+                            'train_linear_system_relative_residual', 'alpha_mean', 'alpha_std',
+                            'gate_mean', 'gate_std', 'avg_frame_inference_ms', 'val_avg_frame_inference_ms',
                             'best_psnr', 'best_ssim'):
                     self.assertIn(key, r)
                     if key not in ('gate_alpha',):
                         self.assertTrue(math.isfinite(float(r[key])), key)
+                self.assertGreater(r['avg_frame_inference_ms'], 0.0)
             # Best checkpoints track best validation metrics in epoch records.
             exp_best_psnr = max(r['val_psnr'] for r in epoch_records)
             exp_best_ssim = max(r['val_ssim'] for r in epoch_records)
@@ -1366,8 +1778,12 @@ class TestLossesMetricsAndTraining(unittest.TestCase):
             out_text = check_buf.getvalue()
             for token in ('full_sampling_offline_diagnostics', 'full_rss_vs_gt', 'full_sense_vs_gt',
                           'zero_filled', 'no_learning_cg', 'cg_fixed_lambda', 'acs_coverage',
-                          'sensitivity_normalization', 'patient_isolation', 'sense_adjoint_rel_err'):
+                          'sensitivity_normalization', 'patient_isolation', 'sense_adjoint_rel_err',
+                          'mask_value_check', 'mask_check', 'actual_R(total/sampled)',
+                          'physics_check', 'baselines_summary', 'estimate_sens_from_kspace'):
                 self.assertIn(token, out_text)
+            self.assertIn('"all_binary_0_or_1": true', out_text)
+            self.assertIn('"sense_adjoint_rel_err_lt_1e_5": true', out_text)
 
             # Timing aggregation helper with unequal lengths, including steady null.
             timing = summarize_timing([[10.0], [2.0, 4.0, 6.0], [8.0]])
@@ -1378,6 +1794,44 @@ class TestLossesMetricsAndTraining(unittest.TestCase):
             single = summarize_timing([[5.0], [7.0]])
             self.assertIsNone(single['steady_frame_ms'])
             self.assertAlmostEqual(single['avg_frame_inference_ms'], 6.0)
+
+
+    def test_no_chm_training_logging_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            root = tmp / 'data'
+            root.mkdir()
+            for i in range(3):
+                _write_consistent_h5(root / f'vol_{i}.h5', seed=300 + i, t=3, c=2, h=32, w=32)
+            manifest = tmp / 'splits' / 'split_manifest.json'
+            prepare_dataset(root, manifest, seed=42, acceleration=4, calib_lines=8, smooth_sigma=1.0)
+            out = tmp / 'no_chm_run'
+            cfg = load_config(CONFIG_FILE, [
+                f'data.root={root}', f'data.split_manifest={manifest}',
+                'model.use_chm=false', 'model.num_cascades=2', 'model.cg_iterations=1',
+                f'trainer.device={DEVICE}', 'trainer.epochs=1', f'trainer.output_dir={out}',
+                'data.acceleration=4', 'data.calib_lines=8', 'data.sens_smooth_sigma=1.0',
+            ])
+            self.assertFalse(cfg['model']['use_chm'])
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(run_train(cfg), 0)
+            records = [json.loads(line) for line in (out / 'metrics.jsonl').read_text().splitlines() if line.strip()]
+            vols = [r for r in records if r.get('type') == 'volume']
+            eps = [r for r in records if r.get('type') == 'epoch']
+            self.assertTrue(vols)
+            for r in vols:
+                for key in ('kspace_residual', 'linear_system_relative_residual',
+                            'grad_norm_before_clip', 'grad_clip_ratio'):
+                    self.assertIn(key, r)
+                    self.assertTrue(math.isfinite(float(r[key])))
+                self.assertIsNone(r['gate_mean'])
+                self.assertIsNone(r['gate_std'])
+                self.assertIsNone(r['alpha_mean'])
+                self.assertIsNone(r['alpha_std'])
+                self.assertEqual(r['gate_alpha'], [])
+            self.assertEqual(len(eps), 1)
+            self.assertTrue(math.isfinite(float(eps[0]['avg_frame_inference_ms'])))
+            self.assertTrue(math.isfinite(float(eps[0]['train_linear_system_relative_residual'])))
 
 
 class TestRealData(unittest.TestCase):
