@@ -225,8 +225,8 @@ def estimate_sens_from_kspace(
 
     mask_bin = (mask > 0).to(device=y_meas.device, dtype=y_meas.real.dtype)
     cov_calib = calib_lines if (calib_lines is None or calib_lines > 0) else None
-    acs_stats = acs_sampling_coverage(mask_bin, calib_lines=cov_calib)
     if verbose:
+        acs_stats = acs_sampling_coverage(mask_bin, calib_lines=cov_calib)
         r_tot = acs_stats['actual_acceleration_total_over_sampled']
         r_str = f'{r_tot:.4f}' if r_tot is not None else 'n/a'
         cov_list = [round(v, 4) for v in acs_stats['coverage_per_frame']]

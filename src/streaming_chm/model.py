@@ -24,7 +24,7 @@ import torch.nn as nn
 
 from .cg import CG_DTYPE, complex_cg, relative_residual
 from .chm import CausalHistoryModel, _validate_common
-from .fft_sense import sense_adjoint, sense_forward
+from .fft_sense import fft2c, ifft2c, sense_adjoint, sense_forward
 from .history import StreamingState
 from .unet import (
     UNetDecoder, UNetEncoder, canonical_activation, canonical_normalization, validate_unet_config,
@@ -225,6 +225,7 @@ class StreamingCHM(nn.Module):
         )
 
         # Shared encoder, independent decoder per cascade.
+        self._sense_phase_cache: dict = {}
         self.encoder = UNetEncoder(
             input_channels=self.input_channels,
             encoder_channels=self.encoder_channels,
@@ -325,6 +326,19 @@ class StreamingCHM(nn.Module):
         if len(ids) != batch:
             raise ValueError(f'sequence_id length {len(ids)} does not match batch size {batch}')
         return ids
+
+    def _get_sense_phase_plan(self, height: int, width: int, device: torch.device):
+        """Cache the centered-FFT -> phase-folded equivalence plan for even H/W."""
+        plan_key = (int(height), int(width), device)
+        plan = self._sense_phase_cache.get(plan_key)
+        if plan is None:
+            ii = torch.arange(height, device=device, dtype=torch.float32).view(height, 1)
+            jj = torch.arange(width, device=device, dtype=torch.float32).view(1, width)
+            phase = ((((ii + jj) % 2) == 0).to(torch.float32) * 2.0 - 1.0).view(1, 1, height, width)
+            sign = 1.0 if ((height // 2 + width // 2) % 2 == 0) else -1.0
+            plan = (phase, sign)
+            self._sense_phase_cache[plan_key] = plan
+        return plan
 
     def resolve_chm_schedule(self, progress: float | None = None) -> dict:
         """Resolve effective CHM selection/confidence schedule for a step.
@@ -434,9 +448,11 @@ class StreamingCHM(nn.Module):
         batch = x.shape[0]
         scale_f = scale.to(torch.float32)
         if self.image_representation == 'complex_ri':
-            x_c = x.to(torch.complex64)
-            x_norm = x_c / scale_f.view(batch, 1, 1)
-            return torch.stack([x_norm.real, x_norm.imag], dim=1)
+            scale_b = scale_f.view(batch, 1, 1)
+            return torch.stack(
+                [x.real.to(torch.float32) / scale_b, x.imag.to(torch.float32) / scale_b],
+                dim=1,
+            )
         mag = x.abs().to(torch.float32).unsqueeze(1)
         return mag / scale_f
 
@@ -531,7 +547,37 @@ class StreamingCHM(nn.Module):
             )
             slots = None
 
-        ahy = sense_adjoint(y_t, sens_t, mask_f, norm=self.fft_norm)  # [B, H, W] complex64
+        height, width = y_t.shape[-2], y_t.shape[-1]
+        use_fast_sense = (height % 2 == 0) and (width % 2 == 0)
+        if use_fast_sense:
+            # Centered ortho FFT can be expressed with (-1)^(i+j) phase factors:
+            # F_c(x) = sign * phase_k * F_uncentered(phase_n * x).  Folding the
+            # spatial phase into the sensitivity maps removes all fftshift rolls
+            # from the hot CG normal operator (exactly equivalent for even H/W).
+            phase, sign = self._get_sense_phase_plan(height, width, y_t.device)
+            sens_p = phase * sens_t
+            sens_conj_n = phase * sens_t.conj()
+            sens_conj_adj = sens_conj_n * sign
+            mask_phase = mask_f * phase
+            ahy = (
+                torch.fft.ifft2(y_t * mask_phase, norm=self.fft_norm) * sens_conj_adj
+            ).sum(dim=-3)
+
+            def normal_op(v: torch.Tensor) -> torch.Tensor:
+                coil_images = sens_p * v.unsqueeze(-3)
+                kspace = torch.fft.fft2(coil_images, norm=self.fft_norm) * mask_f
+                coil_back = torch.fft.ifft2(kspace, norm=self.fft_norm)
+                return (coil_back * sens_conj_n).sum(dim=-3) + CG_LAMBDA * v
+        else:
+            ahy = sense_adjoint(y_t, sens_t, mask_f, norm=self.fft_norm)  # [B, H, W] complex64
+            sens_conj = sens_t.conj()
+
+            def normal_op(v: torch.Tensor) -> torch.Tensor:
+                coil_images = sens_t * v.unsqueeze(-3)
+                kspace = fft2c(coil_images, norm=self.fft_norm) * mask_f
+                coil_back = ifft2c(kspace, norm=self.fft_norm)
+                return (coil_back * sens_conj).sum(dim=-3) + CG_LAMBDA * v
+
         # Measurement RMS scale, reduced per sample over H/W, shared by real/imag.
         scale = (
             ahy.abs().square().mean(dim=(-2, -1), keepdim=True)
@@ -543,14 +589,23 @@ class StreamingCHM(nn.Module):
         )  # [B, 1, 1, 1]
 
         schedule = self.resolve_chm_schedule(warmup_progress)
+        sel_thr = schedule['selection_threshold']
+        threshold_t = (
+            None if sel_thr is None else torch.tensor(
+                float(sel_thr), device=y_t.device, dtype=torch.float32
+            )
+        )
+        blend_t = torch.tensor(
+            float(schedule['confidence_blend']), device=y_t.device, dtype=torch.float32
+        )
         chm_kwargs = {
             'selection_mode': schedule['selection_mode'],
             'similarity_type': schedule['similarity_type'],
-            'similarity_threshold': schedule['selection_threshold'],
+            'similarity_threshold': threshold_t,
             'relative_margin': self.relative_margin,
             'max_candidates': self.max_candidates,
             'temperature': self.temperature,
-            'confidence_blend': schedule['confidence_blend'],
+            'confidence_blend': blend_t,
         }
         x = ahy.to(torch.complex64)
         chm_stats_by_cascade: dict[int, dict] = {}
@@ -573,11 +628,14 @@ class StreamingCHM(nn.Module):
             delta = self.decoders[k](feat, skips)
             with _no_autocast(y_t.device):
                 if self.image_representation == 'complex_ri':
+                    scale_b = scale.to(torch.float32).view(batch, 1, 1)
                     delta_re = delta[:, 0].to(torch.float32)
                     delta_im = delta[:, 1].to(torch.float32)
-                    delta_complex = torch.complex(delta_re, delta_im)
-                    scale_b = scale.to(torch.float32).view(batch, 1, 1)
-                    z = (x.to(torch.complex64) + delta_complex * scale_b).to(torch.complex64)
+                    x_re = x.real.to(torch.float32)
+                    x_im = x.imag.to(torch.float32)
+                    z = torch.complex(
+                        x_re + delta_re * scale_b, x_im + delta_im * scale_b,
+                    ).to(torch.complex64)
                 else:
                     mag = x.abs().to(torch.float32).unsqueeze(1)
                     delta_mag = delta.to(torch.float32) * scale
@@ -587,12 +645,7 @@ class StreamingCHM(nn.Module):
                         / (x.abs().to(torch.float32) + self.phase_eps)
                     ).to(torch.complex64)
                 rhs = (ahy + CG_LAMBDA * z).to(torch.complex64)
-                x = complex_cg(
-                    lambda v: self._normal_operator(v, sens_t, mask_f, self.fft_norm),
-                    rhs=rhs,
-                    x0=z,
-                    steps=self.cg_iterations,
-                )
+                x = complex_cg(normal_op, rhs=rhs, x0=z, steps=self.cg_iterations)
                 last_z = z
 
         if use_chm_effective and capacity > 0:
@@ -616,7 +669,7 @@ class StreamingCHM(nn.Module):
 
         if return_diagnostics:
             with torch.no_grad():
-                lin_res = self.linear_system_residual(x, ahy, last_z, sens_t, mask_f)
+                lin_res = relative_residual(normal_op, x, ahy + CG_LAMBDA * last_z)
                 lin_res_mean_t = lin_res.float().mean()
                 if self.chms is not None and len(self.chms) > 0:
                     alphas_t = torch.stack([

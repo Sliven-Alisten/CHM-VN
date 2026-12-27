@@ -183,7 +183,7 @@ class TestConfigAndParser(unittest.TestCase):
         self.assertAlmostEqual(m['threshold_warmup_start_ratio'], 0.05)
         self.assertAlmostEqual(m['threshold_warmup_end_ratio'], 0.20)
         self.assertAlmostEqual(m['threshold_warmup_start_threshold'], 0.0)
-        self.assertEqual(m['patch_chunk_size'], 512)
+        self.assertEqual(m['patch_chunk_size'], 1024)
         self.assertEqual(m['fft_norm'], 'ortho')
         self.assertEqual(m['sampling_type'], 'gro')
         for key in ('lambda_init', 'lambda_eps', 'chm_position', 'share_chm_across_cascades',
@@ -203,6 +203,7 @@ class TestConfigAndParser(unittest.TestCase):
         self.assertAlmostEqual(t['lambda_dc'], 1.0)
         self.assertAlmostEqual(t['lambda_grad'], 0.0)
         self.assertFalse(t['amp'])
+        self.assertTrue(t['compile'])
         self.assertEqual(t['grad_diag_interval'], 0)
         self.assertNotIn('normalize_for_loss', t)
         self.assertNotIn('lambda_init', t)

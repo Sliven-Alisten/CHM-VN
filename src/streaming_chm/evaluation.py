@@ -23,7 +23,8 @@ from .config import (
     build_model, load_checkpoint, parse_override_value, resolve_path, resolve_split, select_device, set_nested,
     validate_config,
 )
-from .data import mask_seed_for_volume
+from .cuda_graph import CudaGraphInferRunner
+from .data import mask_seed_for_volume, volume_shape_counts
 from .losses import kspace_residual_terms, magnitude_l1_loss
 from .metrics import HFEN_FILTER_SPEC, per_frame_metrics, summarize_metrics
 from .prepare import prepare_volume
@@ -144,6 +145,14 @@ def run_evaluate(
     save_timing_events = device.type == 'cuda'
     lag = 1 if history_mode == 'wrong_history' else 0
     bypass = history_mode == 'bypass_chm'
+    graph_min_pixels = 65536
+    infer_runner = None
+    eval_schedule = model.resolve_chm_schedule(None)
+    if device.type == 'cuda' and bool(cfg['trainer'].get('compile', False)):
+        infer_runner = CudaGraphInferRunner(model, cfg, device)
+        for shape in sorted(volume_shape_counts(paths)):
+            if shape[1] * shape[2] >= graph_min_pixels:
+                infer_runner.get(shape, eval_schedule, bypass_chm=bypass, history_lag=lag)
 
     with torch.inference_mode():
         for vi, path in enumerate(paths):
@@ -157,15 +166,29 @@ def run_evaluate(
                 (y[:, ti].contiguous(), mask[:, ti].contiguous(), sens[:, ti].contiguous())
                 for ti in range(t)
             ]
+            infer_graph = None
+            if infer_runner is not None and height * width >= graph_min_pixels:
+                infer_graph = infer_runner.get(
+                    (int(y.shape[2]), height, width), eval_schedule,
+                    bypass_chm=bypass, history_lag=lag,
+                )
 
             if not warmup_done:
-                wstate = None
                 warmup_steps_executed = min(WARMUP_STEPS, t)
-                for wti in range(warmup_steps_executed):
-                    wy, wm, ws = frame_inputs[wti]
-                    _, wstate = model.step(
-                        wy, wm, ws, state=wstate, frame_id=wti, valid=True, sequence_id=vi,
-                    )
+                if infer_graph is not None:
+                    infer_graph.reset_history()
+                    for wti in range(warmup_steps_executed):
+                        wy, wm, ws = frame_inputs[wti]
+                        infer_graph.step(wy, wm, ws)
+                    infer_graph.reset_history()
+                    wstate = None
+                else:
+                    wstate = None
+                    for wti in range(warmup_steps_executed):
+                        wy, wm, ws = frame_inputs[wti]
+                        _, wstate = model.step(
+                            wy, wm, ws, state=wstate, frame_id=wti, valid=True, sequence_id=vi,
+                        )
                 del wstate
                 if device.type == 'cuda':
                     torch.cuda.synchronize(device)
@@ -173,13 +196,20 @@ def run_evaluate(
                 warmup_done = True
 
             state = None
+            if infer_graph is not None:
+                infer_graph.reset_history()
             frames = []
             times_ms: list[float] = []
             usable_history_flags: list[bool] = []
             for ti, (yf, mf, sf) in enumerate(frame_inputs):
-                usable_hist = (
-                    not bypass and model.state_has_usable_history(state, lag=lag)
-                )
+                if infer_graph is not None:
+                    usable_hist = bool(
+                        not bypass and model.history_enabled and ti >= 1 + lag
+                    )
+                else:
+                    usable_hist = (
+                        not bypass and model.state_has_usable_history(state, lag=lag)
+                    )
                 usable_history_flags.append(bool(usable_hist))
                 step_kwargs = dict(
                     state=state, frame_id=ti, valid=True, sequence_id=vi,
@@ -189,14 +219,20 @@ def run_evaluate(
                     start_event = torch.cuda.Event(enable_timing=True)
                     end_event = torch.cuda.Event(enable_timing=True)
                     start_event.record()
-                    x_t, state = model.step(yf, mf, sf, **step_kwargs)
+                    if infer_graph is not None:
+                        x_t = infer_graph.step(yf, mf, sf)
+                    else:
+                        x_t, state = model.step(yf, mf, sf, **step_kwargs)
                     end_event.record()
                     torch.cuda.synchronize(device)
                     ms = float(start_event.elapsed_time(end_event))
                     frames.append(x_t.detach())
                 else:
                     t0 = time.perf_counter()
-                    x_t, state = model.step(yf, mf, sf, **step_kwargs)
+                    if infer_graph is not None:
+                        x_t = infer_graph.step(yf, mf, sf)
+                    else:
+                        x_t, state = model.step(yf, mf, sf, **step_kwargs)
                     ms = (time.perf_counter() - t0) * 1000.0
                     frames.append(x_t.detach())
                 times_ms.append(ms)

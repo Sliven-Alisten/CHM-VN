@@ -143,6 +143,12 @@ def _unpatchify_scalar_crop(
     return x[..., :h, :w]
 
 
+def _cat_or_first(tensors: list[torch.Tensor], dim: int) -> torch.Tensor:
+    if len(tensors) == 1:
+        return tensors[0]
+    return torch.cat(tensors, dim=dim)
+
+
 def _local_candidate_index(
         hp: int, wp: int, search_window: int, device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -172,15 +178,12 @@ def _masked_softmax(scores: torch.Tensor, valid: torch.Tensor, dim: int = -1) ->
     """
     valid_bool = valid.to(dtype=torch.bool)
     scores_f = scores.to(dtype=torch.float32)
-    neg_inf = torch.full_like(scores_f, float('-inf'))
-    masked = torch.where(valid_bool, scores_f, neg_inf)
+    neg_large = torch.full_like(scores_f, -1.0e30)
+    masked = torch.where(valid_bool, scores_f, neg_large)
     max_val = masked.amax(dim=dim, keepdim=True)
-    max_safe = torch.where(torch.isfinite(max_val), max_val, torch.zeros_like(max_val))
-    exp = torch.exp(masked - max_safe)
-    exp = torch.where(valid_bool, exp, torch.zeros_like(exp))
+    exp = torch.exp(masked - max_val) * valid_bool.to(dtype=scores_f.dtype)
     denom = exp.sum(dim=dim, keepdim=True)
-    out = torch.where(denom > 0, exp / denom.clamp_min(1e-12), torch.zeros_like(exp))
-    return out
+    return exp / denom.clamp_min(1e-12)
 
 
 def _safe_softmax(scores: torch.Tensor, valid: torch.Tensor, dim: int) -> torch.Tensor:
@@ -221,8 +224,8 @@ def _select_candidates(
     has_any = valid_bool.any(dim=-1, keepdim=True)
     s_max = masked.amax(dim=-1, keepdim=True)
     s_max_safe = torch.where(torch.isfinite(s_max), s_max, torch.zeros_like(s_max))
-    cond = valid_bool & (sim_f >= float(similarity_threshold)) & (
-        sim_f >= s_max_safe - float(relative_margin)
+    cond = valid_bool & (sim_f >= similarity_threshold) & (
+        sim_f >= s_max_safe - relative_margin
     )
     cond_scores = torch.where(cond, sim_f, neg_inf)
     top_scores, top_slot = torch.topk(cond_scores, k=k, dim=-1, largest=True, sorted=True)
@@ -341,8 +344,8 @@ class LocalStateAlign(nn.Module):
         eff_max_cand = self.max_candidates if max_candidates is None else int(max_candidates)
         eff_temp = self.temperature if temperature is None else float(temperature)
         eff_margin = self.relative_margin if relative_margin is None else float(relative_margin)
-        eff_thresh = self.similarity_threshold if similarity_threshold is None else float(similarity_threshold)
-        conf_thresh = self.similarity_threshold if confidence_threshold is None else float(confidence_threshold)
+        eff_thresh = self.similarity_threshold if similarity_threshold is None else similarity_threshold
+        conf_thresh = self.similarity_threshold if confidence_threshold is None else confidence_threshold
         conf_temp = 0.10 if confidence_temperature is None else float(confidence_temperature)
         valid_masks = _normalize_history_valid(history_valid, b, len(history), current.device)
 
@@ -361,6 +364,7 @@ class LocalStateAlign(nn.Module):
         k_eff = min(eff_topk if eff_mode == 'fixed_topk' else eff_max_cand, window_candidates)
 
         q_tok = q_tok_raw.to(torch.float32)
+        q_sq_tok = (q_tok * q_tok).sum(dim=2)  # [B, N, P]
         chunk_size = int(self.patch_chunk_size) if self.patch_chunk_size is not None else n_patches
         chunk_size = max(1, min(chunk_size, n_patches))
 
@@ -373,12 +377,18 @@ class LocalStateAlign(nn.Module):
         debug_indices: list[torch.Tensor] = []
         debug_sim: list[torch.Tensor] = []
 
-        sim_sum = torch.zeros((), dtype=torch.float32, device=current.device)
-        sim_cnt = torch.zeros((), dtype=torch.float32, device=current.device)
-        sel_sum = torch.zeros((), dtype=torch.float32, device=current.device)
-        pair_cnt = torch.zeros((), dtype=torch.float32, device=current.device)
-        zero_match = torch.zeros((), dtype=torch.float32, device=current.device)
-        best_values: list[torch.Tensor] = []
+        if return_stats:
+            zero_s = torch.zeros((), dtype=torch.float32, device=current.device)
+            sim_sum = zero_s.clone()
+            sim_cnt = zero_s.clone()
+            sel_sum = zero_s.clone()
+            pair_cnt = zero_s.clone()
+            zero_match = zero_s.clone()
+            best_values: list[torch.Tensor] = []
+        else:
+            sim_sum = sim_cnt = sel_sum = pair_cnt = zero_match = None
+            best_values = []
+        batch_index = torch.arange(b, device=current.device).view(b, 1, 1)
 
         for i, h_feat in enumerate(history):
             if h_feat.shape != current.shape:
@@ -391,9 +401,9 @@ class LocalStateAlign(nn.Module):
                 raise ValueError('History feature patch grid does not match current feature grid')
             k_tok = k_tok_raw.to(torch.float32)
             v_tok = v_tok_raw.to(torch.float32)
+            k_sq_tok = (k_tok * k_tok).sum(dim=2)  # [B, N, P]
             v_flat = v_tok.reshape(b, n_patches, c * p * p)
             frame_valid = valid_masks[i].to(device=current.device, dtype=torch.bool)
-            batch_index = torch.arange(b, device=current.device).view(b, 1, 1)
 
             aligned_chunks: list[torch.Tensor] = []
             spatial_chunks: list[torch.Tensor] = []
@@ -414,19 +424,15 @@ class LocalStateAlign(nn.Module):
                 both_c = both_float[start:end].unsqueeze(0)  # [1, nc, W2, P]
                 cand_ok_c = cand_ok[start:end].view(1, nc, window_candidates).expand(b, -1, -1)
 
+                qk = (q_c.unsqueeze(2) * k_c).sum(dim=3)  # [B, nc, W2, P]
+                dot = (qk * both_c).sum(dim=-1)  # [B, nc, W2]
                 if eff_sim == 'scaled_dot_product':
-                    prod = q_c.unsqueeze(2) * k_c  # [B, nc, W2, C, P]
-                    sum_c = prod.sum(dim=3)  # [B, nc, W2, P]
-                    dot = (sum_c * both_c).sum(dim=-1)  # [B, nc, W2]
                     sim = dot / d_eff[start:end].view(1, nc, window_candidates)
                     base_valid = cand_ok_c
                 else:
-                    q_sq = q_c.square().sum(dim=2)  # [B, nc, P]
-                    k_sq = k_c.square().sum(dim=3)  # [B, nc, W2, P]
-                    q_norm_sq = (q_sq.unsqueeze(2) * both_c).sum(dim=-1)
-                    k_norm_sq = (k_sq * both_c).sum(dim=-1)
-                    qk = (q_c.unsqueeze(2) * k_c).sum(dim=3)  # [B, nc, W2, P]
-                    dot = (qk * both_c).sum(dim=-1)
+                    k_sq_c = k_sq_tok[:, flat_idx, :].view(b, nc, window_candidates, p * p)
+                    q_norm_sq = (q_sq_tok[:, start:end].unsqueeze(2) * both_c).sum(dim=-1)
+                    k_norm_sq = (k_sq_c * both_c).sum(dim=-1)
                     q_norm = q_norm_sq.clamp_min(0.0).sqrt()
                     k_norm = k_norm_sq.clamp_min(0.0).sqrt()
                     sim = (dot / (q_norm * k_norm + _COSINE_EPS)).clamp(-1.0, 1.0)
@@ -458,11 +464,7 @@ class LocalStateAlign(nn.Module):
                 w_eff = weights.unsqueeze(-1) * sel_ok.to(dtype=weights.dtype)
                 denom = w_eff.sum(dim=2)  # [B, nc, P]
                 num = (w_eff.unsqueeze(3) * top_v).sum(dim=2)  # [B, nc, C, P]
-                aligned_tok_c = torch.where(
-                    denom.unsqueeze(2) > 0,
-                    num / denom.unsqueeze(2).clamp_min(1e-12),
-                    torch.zeros_like(num),
-                )
+                aligned_tok_c = num / denom.unsqueeze(2).clamp_min(1e-12)
                 aligned_chunks.append(aligned_tok_c)
 
                 query_active_c = query_active[start:end].view(1, nc)
@@ -485,55 +487,75 @@ class LocalStateAlign(nn.Module):
                 if return_stats:
                     with torch.no_grad():
                         sim_d = sim.detach()
-                        valid_d = valid_c
-                        sim_sum = sim_sum + torch.where(valid_d, sim_d, torch.zeros_like(sim_d)).sum()
-                        sim_cnt = sim_cnt + valid_d.sum().to(torch.float32)
+                        sim_sum = sim_sum + torch.where(
+                            valid_c, sim_d, torch.zeros_like(sim_d)
+                        ).sum()
+                        sim_cnt = sim_cnt + valid_c.sum().to(torch.float32)
                         best_mask = has_any & query_active_c & frame_valid.view(b, 1)
-                        best_values.append(s_max.detach()[best_mask].reshape(-1))
+                        best_values.append(torch.where(
+                            best_mask, s_max.detach(),
+                            torch.full_like(s_max, float('inf')),
+                        ))
                         pair_mask = query_active_c & frame_valid.view(b, 1)
                         pair_cnt = pair_cnt + pair_mask.sum().to(torch.float32)
                         sel_sum = sel_sum + torch.where(
                             pair_mask, selected_count.to(torch.float32),
                             torch.zeros_like(selected_count, dtype=torch.float32),
                         ).sum()
-                        zero_match = zero_match + (pair_mask & ~has_match).sum().to(torch.float32)
+                        zero_match = zero_match + (
+                            pair_mask & ~has_match
+                        ).sum().to(torch.float32)
 
-            aligned_tok = torch.cat(aligned_chunks, dim=1)  # [B, N, C, P]
+            aligned_tok = _cat_or_first(aligned_chunks, dim=1)  # [B, N, C, P]
             aligned_map = _unpatchify_crop(aligned_tok, p, c, hp, wp, h, w)
             aligned_list.append(aligned_map.to(dtype=torch.float32))
-            spatial_valid_list.append(torch.cat(spatial_chunks, dim=1))
-            availability_list.append(torch.cat(avail_chunks, dim=1))
-            raw_confidence_list.append(torch.cat(raw_conf_chunks, dim=1))
-            selected_count_list.append(torch.cat(sel_chunks, dim=1))
+            spatial_valid_list.append(_cat_or_first(spatial_chunks, dim=1))
+            availability_list.append(_cat_or_first(avail_chunks, dim=1))
+            raw_confidence_list.append(_cat_or_first(raw_conf_chunks, dim=1))
+            selected_count_list.append(_cat_or_first(sel_chunks, dim=1))
             if return_info:
-                debug_weights.append(torch.cat(w_chunks, dim=1))
-                debug_indices.append(torch.cat(idx_chunks, dim=1))
-                debug_sim.append(torch.cat(sim_chunks, dim=1))
+                debug_weights.append(_cat_or_first(w_chunks, dim=1))
+                debug_indices.append(_cat_or_first(idx_chunks, dim=1))
+                debug_sim.append(_cat_or_first(sim_chunks, dim=1))
 
         stats = None
         if return_stats:
             with torch.no_grad():
-                similarity_mean = sim_sum / sim_cnt.clamp_min(1.0)
+                zero = torch.zeros((), dtype=torch.float32, device=current.device)
+                similarity_mean = (sim_sum / sim_cnt.clamp_min(1.0)).detach()
                 if best_values:
-                    best_all = torch.cat(best_values, dim=0).to(torch.float32)
+                    best_all = _cat_or_first(best_values, dim=0).reshape(-1).to(torch.float32)
                 else:
-                    best_all = torch.zeros((0,), dtype=torch.float32, device=current.device)
-                if best_all.numel() > 0:
-                    best_mean = best_all.mean()
-                    qs = torch.quantile(
-                        best_all,
-                        torch.tensor([0.1, 0.5, 0.9], dtype=torch.float32, device=current.device),
+                    best_all = zero
+                valid_best = torch.isfinite(best_all)
+                best_cnt = valid_best.sum().to(torch.float32)
+                best_mean = (
+                    torch.where(valid_best, best_all, torch.zeros_like(best_all)).sum()
+                    / best_cnt.clamp_min(1.0)
+                ).detach()
+                sorted_vals = torch.sort(best_all).values
+                q_levels = getattr(self, '_quantile_levels', None)
+                if q_levels is None or q_levels.device != current.device:
+                    q_levels = torch.tensor(
+                        [0.1, 0.5, 0.9], dtype=torch.float32, device=current.device,
                     )
-                    p10, p50, p90 = qs[0], qs[1], qs[2]
+                    self._quantile_levels = q_levels
+                ranks = torch.clamp(
+                    torch.ceil(q_levels * best_cnt).to(torch.long) - 1, min=0,
+                )
+                ranks = torch.clamp(ranks, max=max(int(sorted_vals.numel()) - 1, 0))
+                if sorted_vals.numel() > 0:
+                    qs = torch.gather(sorted_vals, 0, ranks)
                 else:
-                    zero = torch.zeros((), dtype=torch.float32, device=current.device)
-                    best_mean, p10, p50, p90 = zero, zero, zero, zero
+                    qs = torch.zeros((3,), dtype=torch.float32, device=current.device)
+                q_valid = (best_cnt > 0).to(dtype=torch.float32)
+                qs = torch.where(q_valid > 0, qs, torch.zeros_like(qs))
                 stats = {
-                    'similarity_mean': similarity_mean.detach(),
+                    'similarity_mean': similarity_mean,
                     'best_similarity_mean': best_mean.detach(),
-                    'best_similarity_p10': p10.detach(),
-                    'best_similarity_p50': p50.detach(),
-                    'best_similarity_p90': p90.detach(),
+                    'best_similarity_p10': qs[0].detach(),
+                    'best_similarity_p50': qs[1].detach(),
+                    'best_similarity_p90': qs[2].detach(),
                     'selected_count_mean': (sel_sum / pair_cnt.clamp_min(1.0)).detach(),
                     'zero_match_ratio': (zero_match / pair_cnt.clamp_min(1.0)).detach(),
                 }
@@ -880,7 +902,7 @@ class CausalHistoryModel(nn.Module):
         projected = [self.history_proj(h) for h in history]
         eff_mode = selection_mode or self.selection_mode
         eff_sim = similarity_type or self.similarity_type
-        eff_thresh = self.similarity_threshold if similarity_threshold is None else float(similarity_threshold)
+        eff_thresh = self.similarity_threshold if similarity_threshold is None else similarity_threshold
         align_info: dict = {}
         aux: dict = {}
         align_stats: dict | None = None
@@ -923,7 +945,13 @@ class CausalHistoryModel(nn.Module):
             align_info = {}
 
         # Blend availability and explicit confidence during warmup ramps.
-        blend = max(0.0, min(1.0, float(confidence_blend)))
+        if torch.is_tensor(confidence_blend):
+            blend = confidence_blend.to(device=current.device, dtype=torch.float32).clamp(0.0, 1.0)
+        else:
+            blend = torch.as_tensor(
+                max(0.0, min(1.0, float(confidence_blend))),
+                device=current.device, dtype=torch.float32,
+            )
         spatial_confs: list[torch.Tensor] = []
         for i in range(len(history)):
             avail = availability[i].to(torch.float32)

@@ -242,6 +242,32 @@ def validate_volume_file(path: str | Path) -> dict:
     }
 
 
+def volume_shape_counts(paths: Sequence[str | Path], max_frames: int | None = None) -> dict[tuple[int, int, int], int]:
+    """Count total frames per (coils, height, width) from HDF5 metadata only."""
+    counts: dict[tuple[int, int, int], int] = {}
+    for path in paths:
+        try:
+            with h5py.File(Path(path), 'r') as hf:
+                if 'kData' not in hf:
+                    continue
+                shape = tuple(int(v) for v in hf['kData'].shape)
+        except Exception:  # noqa: BLE001 - unreadable volumes fall back to eager path
+            continue
+        if len(shape) == 5 and shape[0] == 1:
+            t, h, w, c = shape[1], shape[2], shape[3], shape[4]
+        elif len(shape) == 4:
+            t, h, w, c = shape
+        else:
+            continue
+        if max_frames is not None:
+            t = min(t, int(max_frames))
+        if t < 1 or c < 1 or h < 1 or w < 1:
+            continue
+        key = (int(c), int(h), int(w))
+        counts[key] = counts.get(key, 0) + int(t)
+    return counts
+
+
 def prepare_dataset(
         data_root: str | Path,
         manifest_path: str | Path,

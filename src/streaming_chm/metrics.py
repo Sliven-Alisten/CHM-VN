@@ -6,7 +6,6 @@ import math
 
 import torch
 import torch.nn.functional as F
-from torchmetrics.functional.image import structural_similarity_index_measure as _ssim
 
 SSIM_KERNEL_SIZE = 7
 HFEN_LOG_KERNEL_SIZE = 15
@@ -21,6 +20,17 @@ HFEN_FILTER_SPEC = {
 }
 
 _LOG_KERNEL_CACHE: dict = {}
+_SSIM_KERNEL_CACHE: dict = {}
+
+
+def _ssim_kernel(channel: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    key = (int(channel), int(SSIM_KERNEL_SIZE), dtype, str(device))
+    kernel = _SSIM_KERNEL_CACHE.get(key)
+    if kernel is None:
+        size = SSIM_KERNEL_SIZE
+        kernel = torch.ones((int(channel), 1, size, size), dtype=dtype, device=device) / float(size * size)
+        _SSIM_KERNEL_CACHE[key] = kernel
+    return kernel
 
 
 def _log_kernel(kernel_size: int = HFEN_LOG_KERNEL_SIZE, sigma: float = HFEN_LOG_SIGMA) -> torch.Tensor:
@@ -53,10 +63,26 @@ def ssim_index(pred_mag: torch.Tensor, target_mag: torch.Tensor, data_range: flo
         raise ValueError(
             f'SSIM with 7x7 uniform window requires H,W >= 7, got {tuple(pred_mag.shape[-2:])}'
         )
-    return _ssim(
-        pred_mag, target_mag, data_range=data_range, gaussian_kernel=False,
-        kernel_size=SSIM_KERNEL_SIZE, reduction='none',
-    )
+    pad = SSIM_KERNEL_SIZE // 2
+    preds = F.pad(pred_mag, (pad, pad, pad, pad), mode='reflect')
+    target = F.pad(target_mag, (pad, pad, pad, pad), mode='reflect')
+    c1 = float(0.01 * data_range) ** 2
+    c2 = float(0.03 * data_range) ** 2
+    channel = int(pred_mag.shape[1])
+    kernel = _ssim_kernel(channel, pred_mag.dtype, pred_mag.device)
+    stacked = torch.cat((preds, target, preds * preds, target * target, preds * target))
+    conv = F.conv2d(stacked, kernel, groups=channel)
+    mu_pred, mu_target, pred_sq, target_sq, pred_target = conv.split(pred_mag.shape[0])
+    mu_pred_sq = mu_pred.pow(2)
+    mu_target_sq = mu_target.pow(2)
+    mu_pred_target = mu_pred * mu_target
+    sigma_pred_sq = torch.clamp(pred_sq - mu_pred_sq, min=0.0)
+    sigma_target_sq = torch.clamp(target_sq - mu_target_sq, min=0.0)
+    sigma_pred_target = pred_target - mu_pred_target
+    upper = 2.0 * sigma_pred_target + c2
+    lower = (sigma_pred_sq + sigma_target_sq) + c2
+    ssim_map = ((2.0 * mu_pred_target + c1) * upper) / ((mu_pred_sq + mu_target_sq + c1) * lower)
+    return ssim_map.reshape(ssim_map.shape[0], -1).mean(dim=-1)
 
 
 def hfen_index(pred_mag: torch.Tensor, target_mag: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:

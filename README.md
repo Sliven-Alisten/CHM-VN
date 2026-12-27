@@ -2,7 +2,7 @@
 
 基于 [CineVN](https://github.com/marcvornehm/CineVN) 的展开式重建框架与 [TURTLE](https://github.com/Ascend-Research/Turtle) 的因果历史建模思想，CHM-VN 利用已完成重建的历史帧辅助当前帧恢复。
 
-当前版本已完成：双通道复数 U-Net（`complex_ri`）、动态空间 U-Net 层级（默认 `[16,32,64]`、2 次下采样）、余弦相似度 + 自适应阈值 + 显式匹配置信度的瓶颈 CHM、阈值/置信度预热、按 Cascade 启用 CHM、DC Loss 权重 1.0、可选 Gradient Loss、完整训练统计与 HFEN/Gradient MAE/NMSE 评价、三种历史诊断模式、按 Query Patch 分块与可选 AMP。旧单通道幅度模式与 `[16,24,32,48]`（3 次下采样）结构保留用于消融复现。本次未启动任何新的 150 epoch 完整训练；既有 `exp02_150ep` 与数据划分未改动，历史未跟踪的 `exp03_no_chm_150ep` 记录未纳入本次提交。
+当前版本已完成：双通道复数 U-Net（`complex_ri`）、动态空间 U-Net 层级（默认 `[16,32,64]`、2 次下采样）、余弦相似度 + 自适应阈值 + 显式匹配置信度的瓶颈 CHM、阈值/置信度预热、按 Cascade 启用 CHM、DC Loss 权重 1.0、可选 Gradient Loss、完整训练统计与 HFEN/Gradient MAE/NMSE 评价、三种历史诊断模式、按 Query Patch 分块、可选 AMP，以及默认启用的 CUDA Graph 整帧训练/前向推理加速与后台数据预取。旧单通道幅度模式与 `[16,24,32,48]`（3 次下采样）结构保留用于消融复现。本次未启动任何新的 150 epoch 完整训练；既有 `exp02_150ep` 与数据划分未改动，历史未跟踪的 `exp03_no_chm_150ep` 记录未纳入本次提交。
 
 ## 1. 整体架构
 
@@ -165,7 +165,7 @@ w_c=\operatorname{masked\_softmax}_{c\in\mathcal C}\left(\frac{s_c}{T}\right),\q
 - 仅在有效候选上归一化；所有候选无效时 `weights=0`、聚合特征为 0，不产生 NaN/Inf。
 - 只有一个有效候选时权重严格为 1。
 - 保留像素级有效贡献归一化，避免边界 padding 稀释；输出裁剪回原 Bottleneck 尺寸，不裁剪原始 MRI 边缘。
-- 全局/局部计算分块可配置：`patch_chunk_size`（默认 512；设 `null` 关闭分块）。分块仅在 Query Patch 维切分，已验证分块前后输出与梯度一致；数值敏感的余弦归一化与 masked softmax 内部固定 float32。
+- 全局/局部计算分块可配置：`patch_chunk_size`（默认 1024；设 `null` 关闭分块）。分块仅在 Query Patch 维切分，已验证分块前后输出与梯度一致；数值敏感的余弦归一化与 masked softmax 内部固定 float32。
 
 ### 4.4 Temporal Router
 
@@ -238,6 +238,7 @@ g=\sigma\left(\operatorname{Conv}_{1\times1}\left(
 - 新 Bottleneck 为 1/4 分辨率（默认 64 通道），空间 patch 数约为旧 1/8 分辨率的 4 倍。CHM 仅做局部窗口搜索与向量化 gather/topk/masked softmax，支持按 Query Patch 分块（默认 512），避免全局注意力矩阵与不必要特征复制。
 - 训练统计通过 detached GPU 标量张量累积，每个 volume 结束后统一转换；关闭诊断时（`return_diagnostics=False`）不计算统计；训练日志默认不保存完整 attention matrix。
 - 可选训练 AMP：`trainer.amp=true`（默认 false），U-Net 使用 autocast，CHM 数值计算、复数转换与 CG 保持 float32/complex64。
+- 进一步性能优化（默认启用）：`trainer.compile=true` 时对满足尺寸阈值的 CUDA 训练形状（`H*W >= 65536`，按帧数选取最多 3 个常见 `(C,H,W)`，总像素预算 `3*448*256`）使用 **CUDA Graph 捕获整帧训练步骤**（单帧 B=1 的 SENSE、10 Cascade 的 Encoder/CHM/Decoder/CG、历史特征编码、损失与反向传播一并捕获；每帧一次前向回放 + 一次反向回放，历史 FIFO 在反向入队后更新，数值检查 `check=False` 不做主机同步）。阶段由固定 Top-K 切换到自适应阈值时释放旧图并按新选择模式重新捕获；形状过小、AMP、`grad_diag_interval>0`、`compile=false` 或捕获失败时自动回退原 eager 路径。验证/评价/推理（`_validate`、`evaluate_streaming_chm.py`、`infer_streaming_chm.py`，含 `bypass_chm` / `wrong_history`）捕获仅前向的 CUDA Graph，逐帧输出与 eager 完全一致。此外：训练/验证数据加载使用后台线程预取 HDF5 与 GRO 掩码并 pinned 异步拷贝；偶数 H/W 的 SENSE 使用相位折叠等价中心化 FFT 路径；CG 使用实/虚交错视图并对数学校验提供 `check=False` 延迟检查；SSIM 7×7 均匀核按 dtype/device 缓存且不再在捕获期间构造主机张量；`estimate_sens_from_kspace` 仅在 `verbose=True` 时统计 ACS 覆盖率；默认 `patch_chunk_size=1024`。可通过 `--set trainer.compile=false` 关闭 CUDA Graph 加速或减小 `patch_chunk_size` 以适配小显存。
 
 ## 5. 历史 FIFO 与接口
 
@@ -317,14 +318,14 @@ return x, state
 | threshold_warmup_enabled | `true` |
 | threshold_warmup_start_ratio / end_ratio | 0.05 / 0.20 |
 | threshold_warmup_start_threshold | 0.0 |
-| patch_chunk_size | 512（`null` 关闭分块） |
+| patch_chunk_size | 1024（`null` 关闭分块） |
 | use_local_align / use_temporal_router / use_gate | `true` / `true` / `true` |
 | fft_norm / sampling_type | `ortho` / `gro` |
 | l1_weight / ssim_weight | 0.8 / 0.2 |
 | lambda_dc / lambda_grad | 1.0 / 0.0 |
 | epochs / optimizer / lr / min_lr / weight_decay | 150 / AdamW / 3e-4 / 1e-6 / 1e-4 |
 | warmup_fraction / scheduler / grad_clip | 0.05 / cosine / 1.0 |
-| amp / grad_diag_interval | `false` / 0（0 关闭低频共享梯度诊断） |
+| amp / compile / grad_diag_interval | `false` / `true` / 0（0 关闭低频共享梯度诊断；`compile` 启用整帧训练/推理 CUDA Graph 加速，小尺寸/AMP/`grad_diag_interval>0` 自动回退 eager） |
 | seed / device / output_dir | 42 / cuda / `runs/streaming_chm` |
 | data.root / split_manifest / acceleration | `../data` / `splits/split_manifest.json` / 8 |
 | calib_lines / sens_smooth_sigma / sens_eps | 16 / 2.0 / 1e-6 |
@@ -459,6 +460,9 @@ python -m unittest tests.test_streaming_chm -v
 - **CPU 合成小尺寸冒烟**（`CUDA_VISIBLE_DEVICES=""`，16×16、3 帧、2 Cascade、1 CG step，complex_ri 与 magnitude 各一次前向+反向）：两次输出均为 `(1,3,16,16)`，输出与全部参数梯度有限，耗时约 0.31s；CPU 诊断路径返回 21 个字段且有限。
 - **CUDA 真实尺寸测试**（448×256、4 线圈、15 帧测试 volume，未训练随机权重仅用于显存/性能/管线验证，不代表重建质量）：
   - 默认 B4/C2（1,426,300 参数）：`avg_frame_inference_ms≈126.6`（首帧≈64.4ms，稳态≈131.1ms），评价峰值显存≈366.06 MB；仅模型 step 基准峰值约 225 MB。
+  - CUDA Graph 整帧训练实测（448×256、batch=1、含损失+反向，10 Cascade 默认 B4/C2）：eager 单帧约 **335 ms/帧**（不同运行 334–380 ms，CPU 下发 2 万余个小 kernel 导致 GPU 利用率仅约 20–25%）；启用 `trainer.compile=true` 的整帧 CUDA Graph 捕获后约 **83 ms/帧**（约 4× 加速），训练阶段 GPU 利用率基本保持 100%。完整数据集 1 epoch 实测（124 训练 volume、1796 帧、15 验证 volume，含固定 Top-K→自适应阈值阶段切换的图释放/重捕获与验证推理图捕获）：`epoch_seconds=169.06 s`（此前同配置旧实现日志约 545–550 s/epoch，约 3.2× 加速）；nvidia-smi 1 s 采样 173 个点，平均 GPU 利用率 **92.5%**，中位数 100%，146/173 个采样点为 100%（其余主要来自进程启动、图捕获、验证/数据准备间隙）。数值上，图内前向损失与 eager 逐帧一致（loss maxdiff=0.0），参数梯度差异在 cuDNN/TF32 自身重复运行随机误差量级内（单帧约 1e-5，eager 重复运行本身约 6e-6）；已实测默认配置、magnitude + legacy U-Net（A1）与无 CHM（A3）的图捕获，以及真实尺寸下的图内断点续训（resume 到 epoch 2）。
+  - 验证/评价/推理前向 CUDA Graph 实测（默认 10 Cascade、448×256）：验证单帧 `avg_frame_inference_ms` 由 eager 约 **99.98 ms** 降至 **29.58 ms**，全部验证指标/损失与 eager 完全一致（maxdiff=0.0）；`evaluate_streaming_chm.py` 的 `normal` / `bypass_chm` / `wrong_history` 三种模式在真实数据上保存的预测幅度与 eager 均逐元素一致（maxdiff=0.0），3 Cascade 快速测试中单帧约 24.6→9.0 ms（另已核对三种模式输出互不相同）。显存方面：单个整帧训练图捕获时 `max_memory_allocated≈4.7 GB`、预留约 4.8 GB；同阶段两个形状/两个阶段图约 9.6 GB 预留，切换阶段释放旧图后自动回收（9.58→4.90 GB）；全部在 24 GB RTX 4090 上验证通过。
+  - 数据准备加速：后台线程预取 HDF5 读取（约 0.38 s/volume）+ GRO 掩码生成（约 7 ms）+ pinned 异步拷贝，与 GPU 训练重叠；`estimate_sens_from_kspace` 静默路径不再计算并拷贝 ACS 覆盖率统计；SSIM 均匀核缓存消除捕获期间主机张量创建。
   - 同架构无 CHM A3（969,300 参数）：`avg_frame_inference_ms≈61.6`（首帧≈65.2ms，稳态≈61.3ms），评价峰值显存≈359.03 MB。
   - 单帧训练前向+反向实测峰值显存（448×256、batch=1、chunk=512）：约 **4.32 GB**；chunk=128/512/null 的 autograd 峰值接近（分块主要降低前向临时峰值并保持梯度一致）。
   - 参数量（构造实测）：A0=1,128,298；A1=1,386,578；A2=1,128,628；A3=969,300；A4=1,426,300；B4=1,426,300；B5=1,289,200；C2=1,426,300。旧 exp03 记录的无 CHM 参数量为 686,954（旧架构）、评价记录平均 58.0ms/峰值 705.5MB（历史产物，测量实现与本次不完全相同，仅作背景对照；新默认 B4 增加参数与 CHM 计算，显存/耗时变化以本节实测为准，未运行完整 150 epoch 训练，不虚构重建指标）。

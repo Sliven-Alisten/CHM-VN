@@ -70,7 +70,7 @@ MODEL_DEFAULTS = {
     'threshold_warmup_start_ratio': 0.05,
     'threshold_warmup_end_ratio': 0.20,
     'threshold_warmup_start_threshold': 0.0,
-    'patch_chunk_size': 512,
+    'patch_chunk_size': 1024,
     'fft_norm': 'ortho',
     'sampling_type': 'gro',
     'use_local_align': True,
@@ -96,6 +96,7 @@ TRAINER_DEFAULTS = {
     'output_dir': 'runs/streaming_chm',
     'log_every': 1,
     'amp': False,
+    'compile': True,
     'grad_diag_interval': 0,
     'resume': None,
 }
@@ -361,6 +362,7 @@ def _prepare_trainer(trainer_cfg) -> dict:
         raise ValueError(f"trainer.output_dir must be a non-empty string, got {t['output_dir']!r}")
     t['log_every'] = _require_int('trainer.log_every', t['log_every'], minimum=1)
     t['amp'] = _require_bool('trainer.amp', t['amp'])
+    t['compile'] = _require_bool('trainer.compile', t['compile'])
     t['grad_diag_interval'] = _require_int(
         'trainer.grad_diag_interval', t['grad_diag_interval'], minimum=0
     )

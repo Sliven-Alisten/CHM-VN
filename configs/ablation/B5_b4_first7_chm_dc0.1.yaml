@@ -56,7 +56,7 @@ model:
   threshold_warmup_start_ratio: 0.05
   threshold_warmup_end_ratio: 0.2
   threshold_warmup_start_threshold: 0.0
-  patch_chunk_size: 512
+  patch_chunk_size: 1024
   fft_norm: ortho
   sampling_type: gro
   use_local_align: true
@@ -80,5 +80,6 @@ trainer:
   output_dir: runs/ablation/B5_b4_first7_chm_dc0.1
   log_every: 1
   amp: false
+  compile: true
   grad_diag_interval: 0
   resume: null
