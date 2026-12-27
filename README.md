@@ -1,262 +1,478 @@
-# CHM-VN：基于因果历史建模与物理数据一致性的 MRI 逐帧重建
+# CHM-VN：因果历史建模与物理数据一致性的 MRI 逐帧重建
 
-基于 [CineVN](https://github.com/marcvornehm/CineVN) 的展开式重建框架与 [TURTLE](https://github.com/Ascend-Research/Turtle) 的因果历史建模思想，CHM-VN 利用已完成重建的历史帧辅助当前帧恢复。本文为新版设计规范；当前实现已通过单元与冒烟测试，正式全量训练尚未运行。
+基于 [CineVN](https://github.com/marcvornehm/CineVN) 的展开式重建框架与 [TURTLE](https://github.com/Ascend-Research/Turtle) 的因果历史建模思想，CHM-VN 利用已完成重建的历史帧辅助当前帧恢复。
+
+当前版本已完成：双通道复数 U-Net（`complex_ri`）、动态空间 U-Net 层级（默认 `[16,32,64]`、2 次下采样）、余弦相似度 + 自适应阈值 + 显式匹配置信度的瓶颈 CHM、阈值/置信度预热、按 Cascade 启用 CHM、DC Loss 权重 1.0、可选 Gradient Loss、完整训练统计与 HFEN/Gradient MAE/NMSE 评价、三种历史诊断模式、按 Query Patch 分块与可选 AMP。旧单通道幅度模式与 `[16,24,32,48]`（3 次下采样）结构保留用于消融复现。本次未启动任何新的 150 epoch 完整训练；既有 `exp02_150ep` 与数据划分未改动，历史未跟踪的 `exp03_no_chm_150ep` 记录未纳入本次提交。
 
 ## 1. 整体架构
 
-- U-Net 输入和输出均为单通道幅度图 `[B,1,H,W]`，不拼接多帧，不预测复数残差或相位。
-- 默认 10 个 Cascade，每级仅在 Bottleneck 放置一个独立 CHM；共享空间编码器，解码器按级独立。
-- CHM 由局部 State Align、Temporal Router 和 Confidence Gate 组成。
-- FIFO 保存过去两帧最终重建的 Bottleneck 特征，而非各级 Pre-DC 特征。
-- 每级执行 5 步复数 CG，正则化权重固定为 0.1。
+默认配置（`configs/streaming_chm.yaml`，对应 B4 + DC=1.0）：
 
 ```text
-当前测量 y_t → SENSE adjoint → x_t^0
+当前测量 y_t → SENSE adjoint → x_t^0 = A_t^H y_t
     ↓ 每个 Cascade（共 10 级）
-幅度归一化 → Shared Encoder → Bottleneck CHM ← History FIFO
-                                  ↓
-                 Decoder + 当前帧 skip features
-                                  ↓
-             单通道幅度残差 → 恢复尺度 → 保持相位
-                                  ↓
-                      CG Data Consistency (5 steps)
-                                  ↓
-                            x_t^{k+1}
+复数归一化（实部/虚部共享 scale） → Shared Encoder → Bottleneck CHM ← History FIFO
+                                                        ↓
+                                   独立 Decoder + 当前帧 skip features
+                                                        ↓
+                         双通道实/虚部残差 → z = x + delta_complex * scale
+                                                        ↓
+                             复数 CG Data Consistency（固定 λ=0.1，5 步）
+                                                        ↓
+                                                  x_t^{k+1}
     ↓ 最后一级完成
-最终重建 x_t^K → Shared Encoder → detach → FIFO 写入一次
+最终重建 x_t^K → Shared Encoder（同表示归一化）→ detach → FIFO 写入一次
 ```
 
-## 2. 数学定义
+- 默认 10 个 Cascade，每级 CG 固定 5 步，CG 正则化系数固定为 `0.1`（不是训练参数，也不随 `lambda_dc` 改变）。
+- 共享 Encoder，每个 Cascade 独立 Decoder 与独立 CHM（仅启用的 Cascade 有 CHM 参数）。
+- 默认拓扑：`complex_ri`，`encoder_channels=[16,32,64]`，`num_pool_layers=2`，`input_channels=2`，`output_channels=2`。
+- 默认 CHM：`cosine` + `adaptive_threshold`（阈值 0.60、相对 margin 0.10、最多 4 个候选）+ 显式匹配置信度（`confidence_temperature=0.10`）+ 阈值预热。
+- 默认损失：`0.8*L1 + 0.2*(1-SSIM) + 1.0*DC_Loss + 0.0*Gradient_Loss`。
 
-### 2.1 单通道历史条件重建
+## 2. 图像表示与数学定义
 
-令当前测量为 $y_t$，SENSE 算子为 $A_t$，初始化 $x_t^0=A_t^Hy_t$。尺度只由当前测量决定，按样本归约空间维度并停止梯度：
+### 2.1 共享测量尺度
 
-```math
-s_t=\max(\operatorname{RMS}(|A_t^Hy_t|),10^{-6}).
-```
+对当前帧测量计算 SENSE 伴随 $A_t^Hy_t$，按样本只在 H、W 维求 RMS 尺度，停止梯度并设置下限：
 
-第 $k$ 级的幅度残差预测为：
+\[
+s_t=\max\left(\sqrt{\operatorname{mean}_{H,W}\left|A_t^Hy_t\right|^2},\,10^{-6}\right).
+\]
 
-```math
-\begin{aligned}
-m_t^k&=|x_t^k|,\\
-(F_t^k,\mathrm{Skip}_t^k)&=E(m_t^k/s_t),\\
-\widetilde F_t^k&=\mathrm{CHM}_k(F_t^k,H_t^k),\\
-\Delta m_t^k&=s_tD_k(\widetilde F_t^k,\mathrm{Skip}_t^k),\\
-z_t^k&=\max(m_t^k+\Delta m_t^k,0)\odot\frac{x_t^k}{|x_t^k|+\epsilon}.
-\end{aligned}
-```
+实部与虚部（或幅度）共享同一个 $s_t$。
 
-归一化仅作用于网络幅度输入输出；SENSE、CG 和 k-space 残差保持原始物理尺度。无历史或关闭 CHM 时，融合严格退化为恒等映射。
+### 2.2 `complex_ri` 模式（默认）
 
-### 2.2 物理数据一致性
+输入为 `complex64` 的 $x_t^k\in\mathbb{C}^{B\times H\times W}$。网络输入：
 
-```math
+\[
+x^{\mathrm{norm}}=\frac{x_t^k}{s_t},\qquad
+\mathrm{input}=\operatorname{stack}\left[\Re(x^{\mathrm{norm}}),\,\Im(x^{\mathrm{norm}})\right]\in\mathbb{R}^{B\times2\times H\times W}.
+\]
+
+U-Net 输出双通道 $\delta_t^k\in\mathbb{R}^{B\times2\times H\times W}$，分别表示归一化实部残差与虚部残差：
+
+\[
+\Delta_t^k=\delta_{t,0}^k+i\delta_{t,1}^k,\qquad
+z_t^k=x_t^k+s_t\Delta_t^k.
+\]
+
+`complex_ri` 模式不做幅度非负截断、不强制恢复原始相位、不预测单通道幅度残差；U-Net 使用普通实值 `Conv2d` 处理两个通道。SENSE、FFT/IFFT、CG 和 k-space 数据一致性始终在原始物理尺度上进行。AMP 环境下双通道复数转换与 CG 固定使用 `float32/complex64`。
+
+### 2.3 `magnitude` 模式（公平消融保留）
+
+\[
+m_t^k=|x_t^k|,\qquad
+\mathrm{input}=\frac{m_t^k}{s_t}\in\mathbb{R}^{B\times1\times H\times W},
+\]
+
+\[
+z_t^k=\max(m_t^k+s_t\delta_t^k,0)\cdot\frac{x_t^k}{|x_t^k|+\epsilon}.
+\]
+
+### 2.4 FIFO 编码一致性
+
+每帧最后一级 CG 完成后，使用**同一**表示与归一化方式编码最终重建结果，只写入一次 FIFO 并 detach：
+
+\[
+B_t=\operatorname{detach}\left(E_{\mathrm{bottleneck}}\left(\operatorname{enc}(x_t^K/s_t)\right)\right),
+\]
+
+其中 `enc` 在 `complex_ri` 下为 `stack([Re, Im])`，在 `magnitude` 下为 `|x|/s`。当前帧编码与历史帧编码完全一致。
+
+### 2.5 物理数据一致性
+
+\[
 A_t(x)=M_t\odot\mathcal F(S_t\odot x),\qquad
 A_t^H(y)=\sum_c\overline{S_{t,c}}\odot\mathcal F^{-1}(M_t\odot y_c).
-```
+\]
 
-FFT/IFFT 使用中心化正交归一化，仅作用于 H、W。每级求解：
+每级求解：
 
-```math
-x_t^{k+1}\approx\arg\min_u\frac12\|A_tu-y_t\|_2^2+\frac{0.1}{2}\|u-z_t^k\|_2^2.
-```
+\[
+\min_u \frac12\|A_tu-y_t\|_2^2+\frac{0.1}{2}\|u-z_t^k\|_2^2
+\iff (A_t^HA_t+0.1I)u=A_t^Hy_t+0.1z_t^k,
+\]
 
-```math
-(A_t^HA_t+0.1I)u=A_t^Hy_t+0.1z_t^k.
-```
+以 $z_t^k$ 为初值最多执行 5 步复数 CG（已收敛样本保持当前迭代），使用 complex64、逐样本实部 Hermitian 内积及有限值/正曲率检查，保留当前帧计算图。FFT/IFFT 仅作用于 H、W，使用中心化正交归一化。
 
-以 $z_t^k$ 初始化，执行最多 5 次 CG（已收敛样本可提前停止）。固定系数 0.1，不使用可学习 rho、Softplus 或逐级 lambda 参数。CG 使用 complex64、逐样本实部 Hermitian 内积、有限值和正曲率检查，保留当前帧计算图。记录线性系统相对残差，与最终测量残差区分。
+## 3. 动态空间 U-Net 结构
 
-## 3. 网络结构
+网络由 `encoder_channels` 与 `num_pool_layers` 动态构造，只有一套网络代码。要求 `len(encoder_channels) == num_pool_layers + 1`。每个层级使用 `3×3 Conv2d`、Residual Conv Block、`AvgPool2d(2,2)` 下采样、nearest interpolation 上采样、Encoder-Decoder skip 融合，输出层为 1×1 线性卷积。
 
-### 3.1 Historyless U-Net
+默认 `encoder_channels=[16,32,64]`、`num_pool_layers=2`、`image_representation=complex_ri`（2 通道），448×256 示例尺寸：
 
-通道固定为 `1→16→24→32→48→32→24→16→1`。示例尺寸如下（省略 batch）：
+| 层级 | 张量尺寸（省略 batch） |
+|---|---|
+| Input | 2×448×256 |
+| Encoder0 (stem) | 16×448×256 |
+| Down1 (AvgPool2d + block) | 32×224×128 |
+| Down2 (AvgPool2d + block) | 64×112×64 |
+| Bottleneck (2 个 Residual Conv Block) | 64×112×64 |
+| Adaptive CHM | 64×112×64 |
+| Decoder1 (nearest ↑ + conv + skip fuse) | 32×224×128 |
+| Decoder0 (nearest ↑ + conv + skip fuse) | 16×448×256 |
+| Output (1×1 linear) | 2×448×256 |
 
-| 层级 | 操作 | C×H×W |
-|---|---|---|
-| Input | 归一化幅度 | 1×448×256 |
-| Stem | Conv 3×3 | 16×448×256 |
-| Down1 | stride 2 | 24×224×128 |
-| Down2 | stride 2 | 32×112×64 |
-| Down3 | stride 2 | 48×56×32 |
-| Backbone | 两个双卷积残差块 | 48×56×32 |
-| CHM | 局部历史融合 | 48×56×32 |
-| Up1 | 上采样、skip 融合 | 32×112×64 |
-| Up2 | 上采样、skip 融合 | 24×224×128 |
-| Up3 | 上采样、skip 融合 | 16×448×256 |
-| Head | 1×1 线性卷积 | 1×448×256 |
+- 奇数 H/W：网络瓶颈为向下取整分辨率，解码器每级显式插值到实际 encoder skip 的尺寸，最后输出恢复精确输入 H/W。
+- `normalization` 支持 `groupnorm`（默认）与 `instancenorm`；`activation` 支持 `silu`（默认）与 `leakyrelu`（斜率 0.01）。
+- 保留原 `[16,24,32,48]`、`num_pool_layers=3` 作为可复现实验配置（通过同一动态构造器实现）。
+- 不引入非因果时间卷积，不访问未来帧。
 
-卷积默认 3×3、padding=1，GroupNorm 分组整除通道数，SiLU 激活。双线性上采样对齐实际 skip 尺寸，`align_corners=False`。输出头不使用非负激活，非负约束在残差相加后执行。除 Bottleneck 外不读取历史。
+## 4. Adaptive CHM
 
-### 3.2 Local State Align
+### 4.1 局部候选与相似度
 
-每级使用独立历史投影 $P_k$ 和 Q/K/V 投影。将当前特征与投影后的历史特征划分为不重叠 3×3 patch。每个 Query 在每个历史帧对应位置周围 5×5 patch 网格内检索，最多 25 个候选，保留有效 Top-3。
+当前特征与各历史帧特征投影为 Q/K/V，并划分为不重叠的 `patch_size×patch_size` patch；Bottleneck 高宽向上补齐到 `patch_size` 倍数（padding mask 保留部分有效边缘 patch），每个 Query 在对应位置周围 `search_window×search_window` 网格内检索，只 gather 局部候选，不构造全局 N×N 矩阵。
 
-```math
-s_{i,n,q}=\langle Q_n,K_{i,q}\rangle/\sqrt d,\qquad
-\widehat V_{i,n}=\sum_{q\in\mathrm{Top3}(s)}\mathrm{softmax}_q(s)V_{i,q}.
-```
+有效候选要求：在窗口内、与 Query 的交集非空、不越界、历史帧有效。余弦相似度只在 Q/K 共同有效像素上计算：
 
-其中 n 为当前 patch 位置，q 为局部候选位置，i 为历史帧。先屏蔽越界和无效历史，再选择 Top-k；有效候选不足时使用实际数量。正常前向仅 gather 局部候选，不构造全局 N×N 矩阵。
+\[
+\operatorname{dot}=\sum_{c,p\in\mathrm{both}} Q_{n,p,c}K_{q,p,c},\quad
+\|Q\|=\sqrt{\sum_{c,p\in\mathrm{both}}Q^2},\quad
+\|K\|=\sqrt{\sum_{c,p\in\mathrm{both}}K^2},
+\]
 
-**Padding：** Bottleneck 高宽向上补齐到 3 的倍数，56×32 补为 57×33，得到 19×11 个 patch。保留部分有效的边缘 patch，完全无效候选屏蔽；Q/K 相似度仅使用双方有效元素（按有效维度缩放），V 的 padding 元素置零，聚合时按有效贡献归一化，避免边缘被零填充稀释。无有效贡献时输出零历史增量。还原后裁剪至原 Bottleneck 尺寸。不得裁掉原始 MRI 边缘。
+\[
+\mathrm{sim}(Q,K)=\operatorname{clamp}\left(\frac{\operatorname{dot}}{\|Q\|\,\|K\|+\epsilon},-1,1\right).
+\]
 
-### 3.3 Temporal Router
+范数过小（`<=1e-8`）、全部 padding、越界候选与无效历史帧均被屏蔽。`similarity_type` 还支持原 `scaled_dot_product`：
 
-空间对齐完成后，只在相同 patch 位置的历史帧维度执行路由：
+\[
+\mathrm{sim}=\frac{\sum Q\odot K\odot\mathrm{both}}{\sqrt{C\cdot|\mathrm{both}|}}.
+\]
 
-```math
-a_{i,n}=\mathrm{softmax}_i(q_n^\top k_{i,n}/\sqrt d+b_i),\qquad
+### 4.2 自适应候选选择
+
+对每个 batch、历史帧、Query Patch 独立计算。先取有效局部候选最高相似度 $s_{\max}$，保留同时满足：
+
+\[
+s_c\ge\tau_{\mathrm{thr}}\quad\text{且}\quad s_c\ge s_{\max}-\Delta_{\mathrm{margin}}
+\]
+
+的候选，再按相似度保留最多 `max_candidates=4` 个。有效候选数允许为 0、1、2、3、4；不强制至少保留一个，也不用无效候选补足。`fixed_topk` 模式复现原 Top-3 逻辑（`topk=3`，softmax 对相似度不做 temperature 缩放；有效候选不足时用实际数量）。
+
+### 4.3 候选聚合
+
+\[
+w_c=\operatorname{masked\_softmax}_{c\in\mathcal C}\left(\frac{s_c}{T}\right),\qquad
+\widehat V_{i,n}=\frac{\sum_c w_c\,\mathrm{valid}_{c}\,V_{i,c}}
+{\sum_c w_c\,\mathrm{valid}_{c}}.
+\]
+
+- 仅在有效候选上归一化；所有候选无效时 `weights=0`、聚合特征为 0，不产生 NaN/Inf。
+- 只有一个有效候选时权重严格为 1。
+- 保留像素级有效贡献归一化，避免边界 padding 稀释；输出裁剪回原 Bottleneck 尺寸，不裁剪原始 MRI 边缘。
+- 全局/局部计算分块可配置：`patch_chunk_size`（默认 512；设 `null` 关闭分块）。分块仅在 Query Patch 维切分，已验证分块前后输出与梯度一致；数值敏感的余弦归一化与 masked softmax 内部固定 float32。
+
+### 4.4 Temporal Router
+
+Temporal Router 只在同一 Query 位置的历史帧之间计算，并将空间匹配成功 mask 传入：
+
+\[
+a_{i,n}=\operatorname{masked\_softmax}_{i}\left(
+\frac{q_n^\top k_{i,n}}{\sqrt{C\cdot|\mathrm{both}|}}+b_i
+\right),\qquad
 G_n=\sum_i a_{i,n}v_{i,n}.
-```
+\]
 
-屏蔽无效历史；全无效时旁路。复杂度为 O(LND)，不含局部对齐。禁止再次全局空间检索；不保留旧全局 FHR 实现。
+无有效空间匹配或整帧无效的历史帧不能参与时间 Softmax；若某 Query 所有历史帧均无匹配，则该位置历史增量严格为零。Router 不再执行任何全局空间注意力。
 
-### 3.4 Confidence Gate
+### 4.5 显式匹配置信度与门控
 
-将历史聚合还原为空间特征并投影为 U，使用轻量门控：
+对每个历史帧/Query Patch：
 
-```math
-U=W_O G,\quad g=\sigma(\mathrm{Conv}_{1\times1}(\mathrm{SiLU}(\mathrm{Conv}_{1\times1}([F,U,|F-U|])))),\quad
-\widetilde F=F+\alpha_k g\odot U.
-```
+\[
+\mathrm{conf}_{i,n}=
+\begin{cases}
+\sigma\left(\dfrac{s_{\max}-\tau_{\mathrm{thr}}}{T_{\mathrm{conf}}}\right), & \text{存在有效选中候选},\\
+0, & \text{无有效候选}.
+\end{cases}
+\]
 
-门控输出 `[B,1,H_b,W_b]`，每级独立可学习 alpha，初始化 0.01。alpha 不是 CG 权重。各级 CHM 的投影、路由和门控参数独立。无有效历史时严格返回 F。仅显式请求时返回调试注意力，不在正常前向收集大矩阵。
+通过 Temporal Router 权重聚合得到综合匹配置信度：
 
-## 4. 历史状态与前向接口
+\[
+C_n=\sum_i a_{i,n}\,\mathrm{conf}_{i,n},
+\]
 
-每帧最终 CG 完成后，复用共享编码器生成历史特征：
+再按与 patch padding 完全一致的裁剪还原规则还原为 Bottleneck 空间尺寸 `[B,1,H_b,W_b]`。门控与最终输出：
 
-```math
-B_t=\operatorname{detach}(E_{\rm bottleneck}(|x_t^K|/s_t)),\qquad
-H_t^k=\{P_k(B_\tau):\max(0,t-L)\le\tau<t\},\quad L=2.
-```
+\[
+g=\sigma\left(\operatorname{Conv}_{1\times1}\left(
+\operatorname{SiLU}\left(\operatorname{Conv}_{1\times1}([F,U,|F-U|])\right)\right)\right),
+\qquad U=W_OG,
+\]
 
-FIFO 项保存 frame_id、sequence_id 和一份 Bottleneck 特征。共享编码器通过当前帧路径获得梯度，历史写入使用 no_grad。所有 Cascade 读取同一历史快照，最终仅写入一次；无效帧不入队，切换序列清空，各 batch 样本状态独立。关闭 CHM 时跳过历史计算。默认且唯一跨帧训练策略为 detach，不实现 TBPTT 或旧 per-cascade memory。
+\[
+\boxed{F_{\mathrm{out}}=F+\alpha_k\cdot C\cdot g\odot U}.
+\]
+
+- `alpha_k` 为每个生效 Cascade 独立可学习参数，初始化为 0.01。
+- 置信度只乘一次；不重复乘两次 confidence。
+- 所有历史无效或无可靠候选时，即使输出投影含 bias，也通过逐像素条件严格保证 $F_{\mathrm{out}}=F$。
+- `use_match_confidence=false` 时置信度退化为“该位置是否存在选中候选”的可用性 mask（再经 Router 权重聚合），用于独立验证显式置信度的效果。
+
+### 4.6 相似度阈值预热
+
+配置：`threshold_warmup_enabled: true`、`threshold_warmup_start_ratio: 0.05`、`threshold_warmup_end_ratio: 0.20`、`threshold_warmup_start_threshold: 0.0`。
+
+训练进度 $p=\mathrm{global\_step}/\mathrm{total\_updates}$：
+
+- $p\le0.05$：使用 cosine `fixed_topk`（原 Top-3 逻辑），关闭绝对阈值、相对 margin 与显式置信度抑制（`confidence_blend=0`，置信度退化为可用性）。
+- $0.05<p<0.20$：阈值从 `threshold_warmup_start_threshold`（默认 0.0）线性升到目标阈值 0.60，同时置信度混合系数从 0 线性升到 1，逐步启用阈值与置信度机制。
+- $p\ge0.20$：使用目标阈值 0.60 与完整显式置信度。
+- 起始阈值默认 0.0 由余弦相似度范围 $[-1,1]$ 与随机/初期 Q/K 分数集中分布在 0 附近设计，可通过 `threshold_warmup_start_threshold` 覆盖为基于训练集统计的合理值；阈值从不使用测试集确定。
+- `global_step` 保存在 checkpoint 中，resume 后预热进度按同一公式恢复；训练日志记录每帧/vol/epoch 实际使用的 `effective_similarity_threshold`（fixed_topk 阶段为 `null`，ramp/target 为数值）。
+- 训练中的验证与正式推理均明确采用**固定目标阈值策略**（不启用 warmup，不依赖进度）。
+- 仅当 `threshold_warmup_enabled` 且 `selection_mode=adaptive_threshold` 时启用预热；固定 Top-3 配置本身不启用预热。
+
+### 4.7 指定 Cascade 使用 CHM
+
+`chm_cascade_indices: null` 表示全部 Cascade 使用 CHM；例如 `[0,1,2,3,4,5,6]` 表示前 7 级启用 CHM，后 3 级直接使用当前帧 Bottleneck 特征（不构建对应 CHM 参数）。所有生效 CHM 读取同一份历史快照；每帧最终 CG 完成后只写入一次 FIFO；`model.use_chm=false` 时完全关闭历史计算、CHM 参数与 FIFO 写入。
+
+### 4.8 显存与性能
+
+- 新 Bottleneck 为 1/4 分辨率（默认 64 通道），空间 patch 数约为旧 1/8 分辨率的 4 倍。CHM 仅做局部窗口搜索与向量化 gather/topk/masked softmax，支持按 Query Patch 分块（默认 512），避免全局注意力矩阵与不必要特征复制。
+- 训练统计通过 detached GPU 标量张量累积，每个 volume 结束后统一转换；关闭诊断时（`return_diagnostics=False`）不计算统计；训练日志默认不保存完整 attention matrix。
+- 可选训练 AMP：`trainer.amp=true`（默认 false），U-Net 使用 autocast，CHM 数值计算、复数转换与 CG 保持 float32/complex64。
+
+## 5. 历史 FIFO 与接口
 
 ```python
-# 示意接口；实际签名沿用项目接口
-A, AH = build_sense_operators(mask_t, sens_t)
+# 示意接口（实际沿用项目既有签名）
+A, AH = build_sense_operators(mask_t, sens_t)  # 项目内通过 sense_forward/sense_adjoint 实现
 ahy = AH(y_t)
+scale = ahy.abs().square().mean((-2, -1), keepdim=True).sqrt().clamp_min(1e-6).detach()
 x = ahy
-scale = ahy.abs().square().mean((-2, -1), keepdim=True).sqrt()
-scale = scale.clamp_min(1e-6).detach().unsqueeze(1)
 for k in range(num_cascades):
-    mag = x.abs().unsqueeze(1)
-    feat, skips = shared_encoder(mag / scale)
-    if use_chm:
-        feat = chm[k](feat, state)  # 内部独立历史投影
-    delta = decoders[k](feat, skips) * scale
-    z = (mag + delta).clamp_min(0)[:, 0] * x / (x.abs() + eps)
-    x = complex_cg(lambda v: AH(A(v)) + 0.1*v,
-                   ahy + 0.1*z, x0=z, steps=5)
+    inp = stack([(x/scale).real, (x/scale).imag], dim=1)  # magnitude 模式为 |x|/scale
+    feat, skips = shared_encoder(inp)
+    if use_chm and k in active_chm_cascades and history_exists:
+        feat = chm[k](feat, history_slots, schedule=...)
+    delta = decoders[k](feat, skips)
+    z = x + complex(delta[:, 0], delta[:, 1]) * scale  # magnitude 模式做非负+相位保持
+    x = complex_cg(lambda v: AH(A(v)) + 0.1*v, ahy + 0.1*z, x0=z, steps=5)
 if use_chm and valid:
     with torch.no_grad():
-        memory, _ = shared_encoder(x.abs().unsqueeze(1) / scale)
+        final_inp = stack([(x/scale).real, (x/scale).imag], dim=1)
+        memory = shared_encoder.encode_bottleneck(final_inp)
     state = fifo_push(state, memory.detach(), capacity=2)
 return x, state
 ```
 
-伪代码展示单序列，实际 FIFO 保留元数据并支持逐样本有效标记。`step(y_t, mask_t, sens_t, state, frame_id, valid, sequence_id)` 返回复数 `[B,H,W]` 与新状态；`forward_sequence` 顺序调用 step，返回 `[B,T,H,W]`，不得把 T 合并进 batch 独立处理。
+`step(y_t, mask_t, sens_t, state, frame_id, valid, sequence_id, return_diagnostics=False, warmup_progress=None, bypass_chm=False, history_lag=0)` 返回复数 `[B,H,W]` 与新状态；`forward_sequence` 顺序调用 `step`，返回 `[B,T,H,W]`，不把 T 合并进 batch。FIFO 仅保留成功重建的有效帧（最终 CG 特征的 detach 副本），各 batch 样本独立，切换 `sequence_id` 清空对应样本历史，无效帧不入队，严格因果。
 
-## 5. 数据与物理诊断
+## 6. 损失函数
 
-原始 H5 轴 `[B,Z,H,W,C]`，示例 `[1,15,448,256,4]`。`kData` 转为 `[B,T,C,H,W]`；`abs(image_sos[...,0])` 为幅度标签 `[B,T,H,W]`。单帧 mask `[B,1,H,W]`，线圈间广播。避免重复 batch 维及无指定维度 squeeze。
+令有效帧集合为 $\Omega$，预测与 GT 均除以该帧 GT 最大值（下限 epsilon）得到 $p_t,g_t$；GT 尺度仅用于监督与评价。
 
-当前 Z 轴切片仅为代理序列，不代表真实动态 MRI 时间帧。按序列顺序处理，训练可打乱 volume，不能打乱内部帧。沿用现有 8:1:1 划分清单；已知患者 ID 时按患者分组，未知时明确 volume 级隔离的限制。
+\[
+\mathcal L_{L1}=\frac1{|\Omega|}\sum_{t\in\Omega}\operatorname{mean}|p_t-g_t|
+\]
+\[
+\mathcal L_{SSIM}=\frac1{|\Omega|}\sum_{t\in\Omega}(1-\mathrm{SSIM}(p_t,g_t))
+\]
+\[
+\mathcal L_{DC}=\frac1{|\Omega|}\sum_{t\in\Omega}\frac{\|A_tx_t^K-y_t\|_2^2}{\|y_t\|_2^2+\epsilon}
+\]
+\[
+\mathcal L_{grad}=\frac1{|\Omega|}\sum_{t\in\Omega}\left[
+\operatorname{mean}|D_xp_t-D_xg_t|+\operatorname{mean}|D_y p_t-D_y g_t|\right]
+\]
 
-沿用本地 `gro.py` 的 CineVN GRO 实现，默认 R=8；保持原 seed/offset、训练 epoch 变化及验证测试固定掩码，不改变采样预算。所有出口掩码严格二值化为 `{0.0, 1.0}`（`(mask > 0)`），杜绝舍入碰撞累加值 `>1` 或整型回绕污染 `y` 与 `A^H A`；诊断同时报告实际加速率 `total_lines / sampled_lines`。灵敏度图仅来自当前已测 ACS 或推理可获得的独立校准数据，默认中心 16 线、平滑 sigma=2.0（复数实虚部分别高斯平滑），平滑后重新做 RSS 归一化（分母 `max(rss, eps*rss_max)`，零分母安全、尺度等变、信号像素 RSS=1）。不得使用 GT、全采样未测数据或未来帧作为模型输入。
+\[
+\boxed{\mathcal L=0.8\mathcal L_{L1}+0.2\mathcal L_{SSIM}+\lambda_{dc}\mathcal L_{DC}+\lambda_{grad}\mathcal L_{grad}}.
+\]
 
-训练前通过 check 入口检查：Full RSS 与 GT 的方向及尺度、Full SENSE（仅离线诊断）、zero-filled 与无学习 CG 基线、ACS 实际覆盖率、实际加速率、灵敏度归一化、FFT/SENSE 伴随误差及 CG 残差。全采样诊断与正式推理隔离。若 ACS 不完整应报告，不自动增加采样线。
+- 默认 `trainer.l1_weight=0.8`、`ssim_weight=0.2`、`lambda_dc=1.0`、`lambda_grad=0.0`；推荐 Gradient Loss 实验使用 `lambda_grad=0.05`。
+- DC Loss 保持原有定义，在原始物理尺度计算且保留梯度；只调整训练损失中的 `trainer.lambda_dc`，CG 内部固定正则化系数仍为 0.1。
+- SSIM 使用可微 7×7 uniform window、data_range=1；小图像明确拒绝。
+- `L1`、`SSIM`、`PSNR` 计算定义与评价协议保持不变；GT 始终是幅度标签，L1/SSIM 在 `abs(pred_complex)` 与 GT 之间计算，不构造不存在的复数 GT。
+- `kspace_residual = sum_valid ||A_t x_t - y_t||^2 / (sum_valid ||y_t||^2 + eps)` 为全局能量加权诊断，与逐帧 DC Loss 分开报告。
 
-## 6. 训练损失
+## 7. 配置参数
 
-令有效帧集合为 Ω，预测和 GT 同时除以该帧 GT 最大值（下限 epsilon），得到 p_t、g_t。GT 尺度仅用于监督与评价。
-
-```math
-\mathcal L_{L1}=\frac1{|\Omega|}\sum_{t\in\Omega}\mathrm{mean}|p_t-g_t|,\qquad
-\mathcal L_{SSIM}=\frac1{|\Omega|}\sum_{t\in\Omega}(1-\mathrm{SSIM}(p_t,g_t)).
-```
-
-SSIM 使用可微 7×7 uniform window、data_range=1；与现有评价协议核对，小图像明确拒绝或采用一致的合法窗口。
-
-```math
-\mathcal L_{DC}=\frac1{|\Omega|}\sum_{t\in\Omega}\frac{\|A_tx_t^K-y_t\|_2^2}{\|y_t\|_2^2+\epsilon},\qquad
-\boxed{\mathcal L=0.8\mathcal L_{L1}+0.2\mathcal L_{SSIM}+0.1\mathcal L_{DC}}.
-```
-
-训练与验证采用同一有效帧等权定义；DC 在原始物理尺度计算并参与梯度。`trainer.lambda_dc` 默认 0.1，可调整，设零仅关闭显式 DC Loss，不改变 CG 固定系数。另报告全局能量加权测量残差 `kspace_residual = sum(residual_energy)/(sum(measured_energy)+eps)`，不能与逐帧 DC Loss 混用。
-
-## 7. 训练配置
-
-唯一默认配置为 `configs/streaming_chm.yaml`。下表为配置语义，实际字段与现有解析器统一。
+唯一默认配置为 `configs/streaming_chm.yaml`（与 `MODEL_DEFAULTS`/`TRAINER_DEFAULTS` 完全一致）。下表为新/变更参数语义（其余数据与训练字段沿用现有解析器）：
 
 | 参数 | 默认值 |
 |---|---|
-| num_cascades | 10 |
-| cg_iterations | 5 |
+| num_cascades / cg_iterations | 10 / 5 |
 | CG lambda | 固定 0.1（非训练参数） |
-| encoder_channels | [16,24,32,48] |
-| input/output_channels | 1/1 |
-| use_chm | true |
-| history_length | 2 |
-| patch_size / search_window / topk | 3 / 5 / 3 |
+| image_representation | `complex_ri`（可选 `magnitude`） |
+| encoder_channels / num_pool_layers | `[16, 32, 64]` / 2 |
+| input_channels / output_channels | 2 / 2（`complex_ri`）；`magnitude` 必须 1/1 |
+| normalization / activation | `groupnorm` / `silu`（可选 `instancenorm` / `leakyrelu`） |
+| chm_cascade_indices | `null`（全部） |
+| history_length / patch_size / search_window | 2 / 3 / 5 |
+| topk / max_candidates | 3 / 4 |
+| similarity_type | `cosine`（可选 `scaled_dot_product`） |
+| selection_mode | `adaptive_threshold`（可选 `fixed_topk`） |
+| similarity_threshold / relative_margin | 0.60 / 0.10 |
+| temperature / confidence_temperature | 0.10 / 0.10 |
+| use_match_confidence | `true` |
 | gate_alpha_init | 0.01 |
-| fft_norm | ortho |
-| sampling_type / acceleration | gro / 8 |
-| calib_lines / sens_smooth_sigma | 16 / 2.0 |
-| epochs | 150 |
-| optimizer | AdamW |
-| lr / min_lr | 3e-4 / 1e-6 |
-| weight_decay | 1e-4 |
-| scheduler | 5% warmup + cosine |
-| grad_clip | 1.0 |
-| l1_weight / ssim_weight / lambda_dc | 0.8 / 0.2 / 0.1 |
+| threshold_warmup_enabled | `true` |
+| threshold_warmup_start_ratio / end_ratio | 0.05 / 0.20 |
+| threshold_warmup_start_threshold | 0.0 |
+| patch_chunk_size | 512（`null` 关闭分块） |
+| use_local_align / use_temporal_router / use_gate | `true` / `true` / `true` |
+| fft_norm / sampling_type | `ortho` / `gro` |
+| l1_weight / ssim_weight | 0.8 / 0.2 |
+| lambda_dc / lambda_grad | 1.0 / 0.0 |
+| epochs / optimizer / lr / min_lr / weight_decay | 150 / AdamW / 3e-4 / 1e-6 / 1e-4 |
+| warmup_fraction / scheduler / grad_clip | 0.05 / cosine / 1.0 |
+| amp / grad_diag_interval | `false` / 0（0 关闭低频共享梯度诊断） |
+| seed / device / output_dir | 42 / cuda / `runs/streaming_chm` |
+| data.root / split_manifest / acceleration | `../data` / `splits/split_manifest.json` / 8 |
+| calib_lines / sens_smooth_sigma / sens_eps | 16 / 2.0 / 1e-6 |
 
-每 volume 内逐帧 backward，按有效帧数平均梯度，每 volume 更新一次参数。Scheduler 按实际 optimizer update 推进。训练日志记录 LR、global_step、裁剪前梯度范数 `grad_norm_before_clip`、裁剪比例 `grad_clip_ratio`、`kspace_residual`、末级 CG 线性系统相对残差 `linear_system_relative_residual`（epoch 汇总为 `train_linear_system_relative_residual`）、`gate_mean`/`gate_std`（有有效历史门控生效的帧上统计，CHM 关闭或无门控帧为 null）、`alpha_mean`/`alpha_std` 与 `gate_alpha`、各损失和验证指标，并在验证阶段按统一计时口径记录 `avg_frame_inference_ms`（及 `val_avg_frame_inference_ms`/`val_first_frame_ms`/`val_steady_frame_ms`）。保存 `best_psnr.pt`、`best_ssim.pt`、`last.pt`，含模型、optimizer、scheduler、epoch、global_step、随机状态、配置及最佳指标；支持新版 checkpoint resume。旧 checkpoint 不兼容时明确报错，不实现旧模型兼容分支。
+数据加载方式、8:1:1 划分清单、GRO 采样预算、本地 `gro.py` 与敏感性图估计逻辑未改变；GRO 掩码在数据出口严格二值化为 `{0.0,1.0}`，诊断报告实际加速率 `total_lines / sampled_lines`（默认 R=8 时为 8.0000）。若当前检出中数据位于仓库内 `./data`，运行命令时追加 `--data-root data` 即可（未改变默认配置语义）。
 
-## 8. 训练与推理入口
+## 8. 训练日志、评价指标与诊断
 
-保留现有五个入口，以下命令沿用原 README 的接口，更新代码后须核对参数解析器。默认数据目录 `../data`，沿用现有划分；仅在明确需要重建清单时使用 prepare 的 `--force`。
+### 8.1 训练日志新增字段
+
+保留原有全部日志字段，并在 volume 与 epoch 记录中增加：
+
+`similarity_mean`、`best_similarity_mean`、`best_similarity_p10`、`best_similarity_p50`、`best_similarity_p90`、`selected_count_mean`、`zero_match_ratio`、`match_confidence_mean`、`attention_entropy`、`gate_mean`、`gate_std`、`alpha_mean`、`alpha_std`、`history_injection_ratio`、`effective_similarity_threshold`、`weighted_l1_loss`、`weighted_ssim_loss`、`weighted_dc_loss`、`gradient_loss`。
+
+- 统计只覆盖有效历史与有效空间位置；无历史的首帧不计入 CHM 统计（通过 `history_frames` 区分），存在历史但匹配失败的位置计入 `zero_match_ratio` 与低置信度/零注入。
+- `history_injection_ratio = ||F_out - F||_2 / (||F||_2 + eps)`。
+- `attention_entropy` 为 Temporal Router 有效历史分布熵；`selected_count_mean`、`zero_match_ratio` 对所有有效 Query-历史对统计。
+- 支持按 Cascade 汇总：volume/epoch 日志包含 `chm_cascade_stats`（键为生效 Cascade 索引字符串，字段同上 + `effective_similarity_threshold`）；顶层字段为生效 Cascade 的平均。
+- 统计量以 detached 标量张量在 GPU 累积，volume 末统一转为 Python 数值，默认不保存完整 attention matrix。
+- 控制台日志仅在每个 epoch 输出一行必要指标（训练 L1/SSIM/DC/Grad/Total、验证 PSNR/SSIM/NRMSE/HFEN/GradMAE/kspace residual、zero_match、当前阈值与最佳指标），不再逐 volume 打印；完整逐 volume 与逐 Cascade 明细仍写入 `metrics.jsonl`。
+- 可选低频共享编码器梯度诊断：`trainer.grad_diag_interval > 0` 时，每隔 N 个 optimizer step 在带历史帧上分别计算图像损失项与 DC Loss 在共享 `encoder.*` 参数上的梯度范数，输出 `shared_grad_norm_image`、`shared_grad_norm_dc`（默认 0 关闭）。
+
+### 8.2 评价指标
+
+保留 `mag_l1`、`PSNR`、`SSIM`、`NRMSE`、`kspace_residual`、参数量、峰值显存、首帧延迟、稳态延迟、平均单帧推理时间；新增：
+
+- **NMSE**：$\mathrm{NMSE}=\sum(p-g)^2/(\sum g^2+\epsilon)$；现有 `nrmse` 保留为 $\sqrt{\mathrm{NMSE}}$。
+- **Gradient MAE**：物理幅度单位下的 `0.5*(mean|dx(pred)-dx(gt)| + mean|dy(pred)-dy(gt)|)`。
+- **HFEN**：统一 LoG 滤波器：`kernel_size=15`、`sigma=1.5`、`normalization='zero_mean_l1'`（核零均值、L1 归一化）、zero padding；按每帧 GT 最大值归一化后计算 `||LoG(pred)-LoG(gt)||_2 / (||LoG(gt)||_2 + eps)`。滤波器参数记录在评价 JSON 的 `metric_definitions.hfen_log_filter` 中。
+
+评价 JSON 新增 `metrics_first_frame`（每个序列首帧）、`metrics_with_history`（实际可用历史帧）、`metrics_no_history`（无可用历史帧）分组汇总，并记录 `history_mode` / `offline_diagnostic`；每 volume 记录 `history_frames`。计时口径与旧版一致：eval + inference_mode、预热后重置 FIFO、CUDA 使用 events、CPU 使用 perf_counter，计时完整 `model.step`（含 SENSE/CG/全部 Cascade/CHM/FIFO），不含 I/O、mask/sens 预处理、指标计算与保存。
+
+### 8.3 推理诊断模式
+
+`evaluate_streaming_chm.py` / `infer_streaming_chm.py` 新增 `--history-mode`：
+
+1. `normal`（默认）：正式因果 FIFO 历史；官方评价。
+2. `bypass_chm`：同一 checkpoint 强制旁路所有 CHM 注入与历史写入（保留相同权重与 Encoder/Decoder）。
+3. `wrong_history`：离线负对照，使用“过期的过去历史”（跳过最新 1 个已完成帧，使用严格更早的过去帧）；只在独立 FIFO 状态运行，不使用未来帧，不污染正式评价状态（`offline_diagnostic=true`，建议使用独立 `--output` 文件）。
+
+## 9. 入口、消融配置与运行命令
+
+保留原有五个入口（`prepare_streaming_chm.py`、`check_streaming_chm.py`、`train_streaming_chm.py`、`evaluate_streaming_chm.py`、`infer_streaming_chm.py`）。
 
 ```bash
+# 默认新配置：准备/检查/训练/续训/评价/推理
 python prepare_streaming_chm.py --config configs/streaming_chm.yaml
 python check_streaming_chm.py --config configs/streaming_chm.yaml --device cuda
 python train_streaming_chm.py --config configs/streaming_chm.yaml --device cuda
-python train_streaming_chm.py --device cuda --set model.use_chm=false --output-dir runs/no_chm
 python train_streaming_chm.py --config configs/streaming_chm.yaml --resume runs/streaming_chm/checkpoints/last.pt --device cuda
 python evaluate_streaming_chm.py --checkpoint runs/streaming_chm/checkpoints/best_psnr.pt --split test --device cuda --output runs/streaming_chm/test_metrics.json
 python infer_streaming_chm.py --checkpoint runs/streaming_chm/checkpoints/best_psnr.pt --split test --device cuda --save-preds runs/streaming_chm/infer_preds --output runs/streaming_chm/infer_metrics.json
+# 可选：AMP 训练 / 低频共享梯度诊断
+python train_streaming_chm.py --config configs/streaming_chm.yaml --device cuda --set trainer.amp=true
+python train_streaming_chm.py --config configs/streaming_chm.yaml --device cuda --set trainer.grad_diag_interval=50
+# 历史诊断模式（同一 checkpoint，输出到独立文件）
+python evaluate_streaming_chm.py --checkpoint runs/streaming_chm/checkpoints/best_psnr.pt --split test --device cuda --history-mode bypass_chm --output runs/streaming_chm/diag_bypass.json
+python evaluate_streaming_chm.py --checkpoint runs/streaming_chm/checkpoints/best_psnr.pt --split test --device cuda --history-mode wrong_history --output runs/streaming_chm/diag_wrong_history.json
 ```
 
-## 9. 评价指标与验收
+### 9.1 消融实验 YAML
 
-报告幅度 L1、PSNR、SSIM、NRMSE、k-space residual、参数量、峰值显存、首帧延迟、稳态延迟及平均单帧推理时间 `avg_frame_inference_ms`。保持现有 PSNR/SSIM 定义，不通过更改评价协议提高指标。
+`configs/ablation/` 下为 12 个可直接运行的完整 YAML（输出目录均在 `runs/ablation/` 下各自独立，不覆盖 `exp02_150ep`/`exp03_no_chm_150ep`）；所有配置共享相同数据划分、GRO 采样器/掩码种子、训练预算（150 epoch、AdamW、lr 3e-4、weight_decay 1e-4、grad_clip 1.0、l1=0.8、ssim=0.2、seed=42）和评价协议：
 
-**计时口径：** eval + inference_mode，模型与输入已在目标设备；预热后重置 FIFO，再计时每个有效帧完整 step（包括 SENSE/CG、全部 Cascade、历史读取和写入），不含 H5 I/O、mask/sens 预处理、指标计算及预测保存。CUDA 使用 events 或同步后的 perf_counter；CPU 使用 perf_counter。batch=1，平均值为所有有效帧耗时总和除以有效帧数，包含每个序列首帧；另报告首帧和后续帧均值。记录设备、精度、输入尺寸、帧数及预热设置。预热帧不计入统计，不能污染正式状态。
+| 实验 | 配置 | 说明 |
+|---|---|---|
+| A0 | `A0_magnitude_legacy_unet_no_chm_dc0.1.yaml` | magnitude + 原 [16,24,32,48] U-Net + no CHM + DC=0.1 |
+| A1 | `A1_magnitude_legacy_unet_top3_chm_dc0.1.yaml` | magnitude + 原 U-Net + 原 Top-3 CHM（scaled dot, fixed_topk, 无显式置信度）+ DC=0.1 |
+| A2 | `A2_complex_legacy_unet_no_chm_dc0.1.yaml` | complex_ri + 原 U-Net + no CHM + DC=0.1 |
+| A3 | `A3_complex_new_unet_no_chm_dc0.1.yaml` | complex_ri + [16,32,64] + no CHM + DC=0.1 |
+| A4 | `A4_complex_new_unet_top3_chm_dc0.1.yaml` | complex_ri + [16,32,64] + 原 Top-3 CHM + DC=0.1 |
+| B2 | `B2_complex_new_unet_cosine_top3_dc0.1.yaml` | complex_ri + [16,32,64] + Cosine Top3 + DC=0.1 |
+| B3 | `B3_complex_new_unet_adaptive_no_conf_dc0.1.yaml` | complex_ri + [16,32,64] + Adaptive Threshold（`use_match_confidence=false`）+ DC=0.1 |
+| B4 | `B4_complex_new_unet_adaptive_conf_dc0.1.yaml` | complex_ri + [16,32,64] + Adaptive Threshold + Match Confidence + DC=0.1 |
+| B5 | `B5_b4_first7_chm_dc0.1.yaml` | B4 仅前 7 个 Cascade 使用 CHM（`chm_cascade_indices=[0..6]`） |
+| C1 | `C1_b4_dc0.5.yaml` | B4 + DC=0.5 |
+| C2 | `C2_b4_dc1.0.yaml` | B4 + DC=1.0（默认配置的 DC 部分） |
+| C3 | `C3_b4_dc1.0_grad0.05.yaml` | B4 + DC=1.0 + Gradient Loss=0.05 |
 
-| 测试 | 验收标准 |
-|---|---|
-| 数据与网络 | 单通道输入输出；不同 H/W 正确恢复；3×3 patch padding 无边缘丢失 |
-| SENSE | 伴随内积相对误差 <1e-5；仅正交 FFT |
-| CG | 全采样单位灵敏度解析解一致；固定 0.1、最多 5 步；混合零残差无 NaN，梯度有限 |
-| CHM | 局部 Top-3、边界 mask、同位置时间路由、全无效旁路；各级参数独立 |
-| FIFO | 最终重建特征、每帧写入一次、detach、跨序列/样本隔离 |
-| 因果性 | 从原始输入预处理开始扰动未来帧，当前及更早输出不变 |
-| 接口 | step 与 forward_sequence 一致 |
-| 训练 | 三帧以上端到端梯度有限；L1/SSIM/DC 定义一致；scheduler 与 resume 正确 |
-| 推理 | 有效帧计时准确，JSON 输出全部指标 |
+```bash
+# 每组消融的完整运行命令（逐组执行；如数据在 ./data 追加 --data-root data）
+python train_streaming_chm.py --config configs/ablation/A0_magnitude_legacy_unet_no_chm_dc0.1.yaml --device cuda
+python train_streaming_chm.py --config configs/ablation/A1_magnitude_legacy_unet_top3_chm_dc0.1.yaml --device cuda
+python train_streaming_chm.py --config configs/ablation/A2_complex_legacy_unet_no_chm_dc0.1.yaml --device cuda
+python train_streaming_chm.py --config configs/ablation/A3_complex_new_unet_no_chm_dc0.1.yaml --device cuda
+python train_streaming_chm.py --config configs/ablation/A4_complex_new_unet_top3_chm_dc0.1.yaml --device cuda
+python train_streaming_chm.py --config configs/ablation/B2_complex_new_unet_cosine_top3_dc0.1.yaml --device cuda
+python train_streaming_chm.py --config configs/ablation/B3_complex_new_unet_adaptive_no_conf_dc0.1.yaml --device cuda
+python train_streaming_chm.py --config configs/ablation/B4_complex_new_unet_adaptive_conf_dc0.1.yaml --device cuda
+python train_streaming_chm.py --config configs/ablation/B5_b4_first7_chm_dc0.1.yaml --device cuda
+python train_streaming_chm.py --config configs/ablation/C1_b4_dc0.5.yaml --device cuda
+python train_streaming_chm.py --config configs/ablation/C2_b4_dc1.0.yaml --device cuda
+python train_streaming_chm.py --config configs/ablation/C3_b4_dc1.0_grad0.05.yaml --device cuda
 
-## 10. 实验设计
+# 统一评价协议示例（每个实验目录分别评价）
+python evaluate_streaming_chm.py --checkpoint runs/ablation/B4_complex_new_unet_adaptive_conf_dc0.1/checkpoints/best_psnr.pt --split test --device cuda --output runs/ablation/B4_complex_new_unet_adaptive_conf_dc0.1/test_metrics.json
+```
 
-优先比较 zero-filled、无学习 CG、同架构无 CHM、完整 CHM。进一步消融历史长度、局部对齐、时间路由、门控和 DC 权重；错误过去历史仅用于诊断，禁止读取未来。所有对照保持划分、GRO 掩码、评价协议和训练预算一致。仅保留有实际研究用途的消融开关，不为复现旧版维护旧网络、旧 FHR、旧历史缓存或旧训练分支。
+也可通过 `--set` 覆盖任意配置，例如：
 
-当前已知旧实验指标为 PSNR 27.217 dB、SSIM 0.7718，仅作问题背景；新版尚未训练验证，不承诺性能提升。
+```bash
+python train_streaming_chm.py --device cuda --set model.use_chm=false --set model.image_representation=magnitude --set model.input_channels=1 --set model.output_channels=1 --set model.encoder_channels=[16,24,32,48] --set model.num_pool_layers=3 --output-dir runs/quick_ablation
+```
 
-## 11. 参考文献
+## 10. Checkpoint 兼容性与历史实验核对
+
+### 10.1 新旧 checkpoint
+
+- 当前 checkpoint 格式升级为 `streaming_chm_v3`，保存 `model`、`optimizer`、`scheduler`、`epoch`、`global_step`、`config`、`best_metrics`、`rng_state`、`metrics`；resume 校验 model 配置完全一致并严格加载 `state_dict`，支持恢复 epoch/global_step/LR 调度与阈值预热进度（由 `global_step/total_updates` 计算）。
+- 旧 `streaming_chm_v2` checkpoint（单通道旧 U-Net 状态字典、旧默认配置）与本版本网络结构/参数键不兼容，`load_checkpoint` 会明确抛出 `Incompatible checkpoint` 错误（包含 legacy/v2 提示），不保留旧模型兼容分支。因此 `exp02_150ep/checkpoints/*` 与 `exp03_no_chm_150ep/checkpoints/*` 仅作为历史结果保留，不能用于本版本 resume 或直接评测；需用新配置重新训练生成 v3 checkpoint。
+
+### 10.2 既有实验与旧 README 的不一致项（以实际源码/日志为准）
+
+检查 `exp02_150ep` 与 `exp03_no_chm_150ep` 后确认：
+
+- **exp02_150ep**：旧配置 schema（`patch_size=8`、`topk=5`、`cg_iterations=3`、`lr=0.001`、`weight_decay=0`、`normalize_for_loss=true`、`chm_heads=4`、`share_encoder/use_state_align/use_fhr/lambda_eps/lambda_init/chm_position` 等），当前 `config.py` 已明确拒绝这些旧键；训练日志包含可学习的逐 Cascade `lambda_k`（末轮升到约 0.36–10.12，并非固定 CG 0.1），没有 `gate/alpha`、`SSIM/DC Loss` 等当前日志字段。其最佳 val PSNR 为 **26.3416 dB（epoch 148）**、最佳 val SSIM 为 **0.7626（epoch 134）**，末轮为 26.1932 dB / 0.7609（`val_kspace_residual≈0.1024`）；旧 README 所写“27.217 dB / 0.7718”无法由现有 `exp02_150ep/metrics.jsonl` 复现。
+- **采样修复与加速率**：当前代码在数据出口对 GRO 掩码严格二值化 `(mask>0)`，测试与 `check_streaming_chm.py` 报告 `actual_R(total/sampled)=8.0000`（与 nominal R=8 一致）；`exp02` 日志早于该修复/诊断字段，未记录实际加速率，不能据其日志核验实际加速率。`exp03` 使用当前采样器/二值掩码协议。
+- **exp03_no_chm_150ep**：工作区历史中曾存在的未跟踪训练目录（未纳入本次提交），旧格式、`use_chm=false`、`data.root=data`；日志记录到 epoch 93/150（并非完成 150 轮），最佳 val PSNR **28.9032 dB（epoch 92）**、最佳 val SSIM **0.7939（epoch 90）**，末轮 28.8771 dB / 0.7924；因无 CHM，其 `gate_mean/gate_std/alpha_mean/alpha_std` 为 null、`gate_alpha=[]`。
+- 旧 README 称“正式全量训练尚未运行”，但工作区历史记录中存在上述 `exp02`（150 epoch）与 `exp03`（93 epoch）记录；旧入口 docstring 示例写 `best.pt`，实际保存的是 `best_psnr.pt`、`best_ssim.pt`、`last.pt`。本 README 已按实际源码与日志更新。
+- 旧实现在 `configs/streaming_chm.yaml` 的默认单通道幅度配置可由消融 A1（及 A0/A2 等）复现其核心设置；`exp02_150ep/` 与数据划分未被本次修改触碰，未跟踪的 `exp03_no_chm_150ep/` 未纳入本次提交。
+
+## 11. 单元测试、冒烟测试与实测结果
+
+运行：
+
+```bash
+python -m unittest tests.test_streaming_chm -v
+```
+
+当前 `tests/test_streaming_chm.py` 共 **48 个测试全部通过**（本机 Python 3.10.8、PyTorch 2.1.2+cu121、RTX 4090 24GB），覆盖：复数双通道互转/零残差恒等、magnitude 与 complex_ri 前向、2/3 次下采样与奇数尺寸、当前帧与 FIFO 编码一致性、余弦相似度公式、动态候选数 0/1/2/3/4、全低阈值严格恒等（即便输出投影含 bias）、单有效历史帧 Router、局部无匹配不影响其他位置、边界 padding/零范数、全无效 masked softmax 无 NaN、置信度/Gate 有限梯度、分块与非分块数值与梯度一致、FIFO 每帧一次写入/detach/样本与序列隔离/因果性、CG 固定 0.1、lambda_dc=1.0 与 Gradient Loss 梯度、三帧端到端反向、部分 Cascade CHM、预热 schedule 与 checkpoint resume、fixed_topk 回归、SENSE 伴随与二值 Mask 回归、HFEN/Gradient MAE/NMSE、三种历史诊断模式与首帧/有历史分组指标、全部消融 YAML 加载与一致性检查等。
+
+- **CPU 合成小尺寸冒烟**（`CUDA_VISIBLE_DEVICES=""`，16×16、3 帧、2 Cascade、1 CG step，complex_ri 与 magnitude 各一次前向+反向）：两次输出均为 `(1,3,16,16)`，输出与全部参数梯度有限，耗时约 0.31s；CPU 诊断路径返回 21 个字段且有限。
+- **CUDA 真实尺寸测试**（448×256、4 线圈、15 帧测试 volume，未训练随机权重仅用于显存/性能/管线验证，不代表重建质量）：
+  - 默认 B4/C2（1,426,300 参数）：`avg_frame_inference_ms≈126.6`（首帧≈64.4ms，稳态≈131.1ms），评价峰值显存≈366.06 MB；仅模型 step 基准峰值约 225 MB。
+  - 同架构无 CHM A3（969,300 参数）：`avg_frame_inference_ms≈61.6`（首帧≈65.2ms，稳态≈61.3ms），评价峰值显存≈359.03 MB。
+  - 单帧训练前向+反向实测峰值显存（448×256、batch=1、chunk=512）：约 **4.32 GB**；chunk=128/512/null 的 autograd 峰值接近（分块主要降低前向临时峰值并保持梯度一致）。
+  - 参数量（构造实测）：A0=1,128,298；A1=1,386,578；A2=1,128,628；A3=969,300；A4=1,426,300；B4=1,426,300；B5=1,289,200；C2=1,426,300。旧 exp03 记录的无 CHM 参数量为 686,954（旧架构）、评价记录平均 58.0ms/峰值 705.5MB（历史产物，测量实现与本次不完全相同，仅作背景对照；新默认 B4 增加参数与 CHM 计算，显存/耗时变化以本节实测为准，未运行完整 150 epoch 训练，不虚构重建指标）。
+- 本机未安装 `scipy/skimage`，HFEN 使用自实现的统一 LoG conv 核（参数已记录）；无新增外部依赖。
+- **实测与估算区分**：上表中的参数量为逐配置构造精确计数（实测）；推理耗时/显存实测覆盖默认 B4/C2（含评价指标计算）与 A3（无 CHM）；单帧训练峰值显存实测覆盖默认 B4/C2（448×256、batch=1、chunk=512）。其余未运行配置（A0/A1/A2/A4/B2/B3/B5/C1/C3 等）的显存仅可按参数量、生效 CHM 级数与 1/4 分辨率 Bottleneck 激活规模估算，未逐一实测；不对未运行实验虚构重建指标或耗时。
+
+## 12. 推荐实验运行顺序
+
+1. 先运行 A0/A3/A2/A4 验证基础表示、U-Net 深度/通道与旧 Top-3 CHM 的影响（尤其确认新 U-Net 与 complex_ri 是否改善结构/高频细节）。
+2. 运行 B2 对照 cosine 相似度与固定 Top-3；再运行 B3（自适应阈值无显式置信度）与 B4（自适应阈值 + 显式置信度），分别隔离动态候选选择与匹配置信度的贡献。
+3. 运行 B5 检验只在前 7 级注入 CHM 是否减少后期过平滑/提升高频保持。
+4. 运行 C1→C2→C3 扫描 DC Loss 权重（0.5/1.0）与 Gradient Loss（0.05），观察 PSNR/SSIM/HFEN/Gradient MAE 与 `zero_match_ratio`、`similarity_mean`、`match_confidence_mean`、`history_injection_ratio` 等训练统计；每组使用同一份训练预算/种子/数据划分与统一评价协议，使用 `normal` 历史模式做正式评价，并按需用 `bypass_chm`、`wrong_history` 做离线诊断对照。
+
+## 13. 参考文献
 
 - [Learning Truncated Causal History Model for Video Restoration, NeurIPS 2024](https://papers.nips.cc/paper_files/paper/2024/file/309fd617a4168d592e543690fbd094db-Paper-Conference.pdf)
 - [TURTLE 官方实现](https://github.com/Ascend-Research/Turtle)

@@ -1,4 +1,13 @@
-"""Streaming evaluation / inference with isolated full-step frame timing."""
+"""Streaming evaluation / inference with isolated full-step frame timing.
+
+Supports three history modes:
+  * ``normal``: official causal FIFO history.
+  * ``bypass_chm``: same checkpoint, CHM injection/history bypassed.
+  * ``wrong_history``: offline negative control using stale past history
+    (newest completed frame skipped); strictly causal, never uses future
+    frames and runs on an isolated FIFO state so it cannot pollute official
+    evaluation state.
+"""
 
 from __future__ import annotations
 
@@ -16,22 +25,16 @@ from .config import (
 )
 from .data import mask_seed_for_volume
 from .losses import kspace_residual_terms, magnitude_l1_loss
-from .metrics import summarize_metrics
+from .metrics import HFEN_FILTER_SPEC, per_frame_metrics, summarize_metrics
 from .prepare import prepare_volume
-from .unet import DECODER_CHANNELS, ENCODER_CHANNELS
 
 
 WARMUP_STEPS = 2
+HISTORY_MODES = ('normal', 'bypass_chm', 'wrong_history')
 
 
 def summarize_timing(per_sequence_ms: list[list[float]]) -> dict:
-    """Aggregate full-step frame timings across sequences (including first frames).
-
-    `avg_frame_inference_ms` = total time of all valid frames / total valid
-    frames, including each sequence's first frame.  `steady_frame_ms` averages
-    all frames after the first of each sequence and is None when no sequence
-    has a subsequent frame.
-    """
+    """Aggregate full-step frame timings across sequences (including first frames)."""
     sequences = [list(times) for times in per_sequence_ms if len(times) > 0]
     total_frames = sum(len(times) for times in sequences)
     if total_frames == 0:
@@ -79,6 +82,17 @@ def _load_model_for_eval(cfg: dict, checkpoint: str | None, overrides: list[str]
     return model, cfg, device
 
 
+def _add_scaled(dst: dict[str, float], src: dict[str, float], weight: float) -> None:
+    for k, v in src.items():
+        dst[k] = dst.get(k, 0.0) + float(v) * weight
+
+
+def _finalize_group(sums: dict[str, float], count: int) -> dict[str, float] | None:
+    if count <= 0:
+        return None
+    return {k: v / float(count) for k, v in sums.items()}
+
+
 def run_evaluate(
         cfg: dict,
         checkpoint: str | None = None,
@@ -88,8 +102,11 @@ def run_evaluate(
         save_preds: str | None = None,
         output: str | None = None,
         overrides: list[str] | None = None,
+        history_mode: str = 'normal',
 ) -> int:
     """Evaluate or run inference; `infer` and `evaluate` share this routine."""
+    if history_mode not in HISTORY_MODES:
+        raise ValueError(f'history_mode must be one of {HISTORY_MODES}, got {history_mode!r}')
     model, cfg, device = _load_model_for_eval(cfg, checkpoint, overrides)
 
     if files:
@@ -120,9 +137,13 @@ def run_evaluate(
     per_volume = []
     per_sequence_ms: list[list[float]] = []
     input_sizes: list[list[int]] = []
+    group_sums = {'first_frame': {}, 'with_history': {}, 'no_history': {}}
+    group_counts = {'first_frame': 0, 'with_history': 0, 'no_history': 0}
     warmup_done = False
     warmup_steps_executed = 0
     save_timing_events = device.type == 'cuda'
+    lag = 1 if history_mode == 'wrong_history' else 0
+    bypass = history_mode == 'bypass_chm'
 
     with torch.inference_mode():
         for vi, path in enumerate(paths):
@@ -132,15 +153,12 @@ def run_evaluate(
                 raise RuntimeError(f'Volume {path} has no frames')
             height, width = int(y.shape[-2]), int(y.shape[-1])
             input_sizes.append([height, width])
-            # Pre-slice contiguous per-frame inputs on device outside timing.
             frame_inputs = [
                 (y[:, ti].contiguous(), mask[:, ti].contiguous(), sens[:, ti].contiguous())
                 for ti in range(t)
             ]
 
             if not warmup_done:
-                # Throwaway warm-up state is never used for official outputs;
-                # official FIFO starts fresh below.
                 wstate = None
                 warmup_steps_executed = min(WARMUP_STEPS, t)
                 for wti in range(warmup_steps_executed):
@@ -157,49 +175,88 @@ def run_evaluate(
             state = None
             frames = []
             times_ms: list[float] = []
+            usable_history_flags: list[bool] = []
             for ti, (yf, mf, sf) in enumerate(frame_inputs):
+                usable_hist = (
+                    not bypass and model.state_has_usable_history(state, lag=lag)
+                )
+                usable_history_flags.append(bool(usable_hist))
+                step_kwargs = dict(
+                    state=state, frame_id=ti, valid=True, sequence_id=vi,
+                    bypass_chm=bypass, history_lag=lag,
+                )
                 if save_timing_events:
                     start_event = torch.cuda.Event(enable_timing=True)
                     end_event = torch.cuda.Event(enable_timing=True)
                     start_event.record()
-                    x_t, state = model.step(
-                        yf, mf, sf, state=state, frame_id=ti, valid=True, sequence_id=vi,
-                    )
+                    x_t, state = model.step(yf, mf, sf, **step_kwargs)
                     end_event.record()
                     torch.cuda.synchronize(device)
                     ms = float(start_event.elapsed_time(end_event))
                     frames.append(x_t.detach())
                 else:
                     t0 = time.perf_counter()
-                    x_t, state = model.step(
-                        yf, mf, sf, state=state, frame_id=ti, valid=True, sequence_id=vi,
-                    )
+                    x_t, state = model.step(yf, mf, sf, **step_kwargs)
                     ms = (time.perf_counter() - t0) * 1000.0
                     frames.append(x_t.detach())
                 times_ms.append(ms)
 
             # Metrics and saving are outside the timed region.
             x_pred = torch.stack(frames, dim=1)  # [B=1, T, H, W]
-            metrics = summarize_metrics(x_pred, target)
+            frame_metrics = per_frame_metrics(x_pred, target)
+            vol_metrics = {k: float(v.mean().item()) for k, v in frame_metrics.items()}
             ratio, _, _ = kspace_residual_terms(
                 x_pred, y, mask, sens, fft_norm=model.fft_norm,
             )
             norm_l1 = float(magnitude_l1_loss(x_pred, target).item())
-            vol_metrics = {k: float(v) for k, v in metrics.items()}
             vol_metrics['mag_l1_norm'] = norm_l1
             vol_metrics['kspace_residual'] = float(ratio.item())
             per_sequence_ms.append(times_ms)
+
+            # First-frame vs with-history metric summaries over per-frame values.
+            frame_cpu = {
+                k: v.detach().float().reshape(-1).cpu().tolist() for k, v in frame_metrics.items()
+            }
+            first_sums: dict[str, float] = {}
+            with_hist_sums: dict[str, float] = {}
+            no_hist_sums: dict[str, float] = {}
+            first_count = with_hist_count = no_hist_count = 0
+            for ti in range(t):
+                vals_t = {k: float(frame_cpu[k][ti]) for k in frame_cpu}
+                if ti == 0:
+                    _add_scaled(first_sums, vals_t, 1.0)
+                    first_count += 1
+                if usable_history_flags[ti]:
+                    _add_scaled(with_hist_sums, vals_t, 1.0)
+                    with_hist_count += 1
+                else:
+                    _add_scaled(no_hist_sums, vals_t, 1.0)
+                    no_hist_count += 1
+            if first_count:
+                _add_scaled(group_sums['first_frame'], first_sums, 1.0)
+                group_counts['first_frame'] += first_count
+            if with_hist_count:
+                _add_scaled(group_sums['with_history'], with_hist_sums, 1.0)
+                group_counts['with_history'] += with_hist_count
+            if no_hist_count:
+                _add_scaled(group_sums['no_history'], no_hist_sums, 1.0)
+                group_counts['no_history'] += no_hist_count
+
             per_volume.append({
                 'volume_id': volume_id,
                 'frames': t,
+                'history_frames': int(sum(usable_history_flags)),
                 'input_size': [height, width],
                 'mask_seed': mask_seed_for_volume(int(cfg['data'].get('mask_seed', 42)), volume_id, epoch=None),
                 'metrics': vol_metrics,
+                'metrics_first_frame': _finalize_group(first_sums, first_count),
+                'metrics_with_history': _finalize_group(with_hist_sums, with_hist_count),
                 'first_frame_ms': float(times_ms[0]),
                 'steady_frame_ms': float(sum(times_ms[1:]) / len(times_ms[1:])) if len(times_ms) > 1 else None,
                 'inference_ms': float(sum(times_ms)),
             })
-            print(f'[val] {volume_id} frames={t} ' + ' '.join(f'{k}={v:.5g}' for k, v in vol_metrics.items()), flush=True)
+            print(f'[eval] {volume_id} frames={t} ' + ' '.join(
+                f'{k}={v:.5g}' for k, v in vol_metrics.items()), flush=True)
 
             for k, v in vol_metrics.items():
                 metric_sums[k] = metric_sums.get(k, 0.0) + v * t
@@ -244,6 +301,15 @@ def run_evaluate(
         'torch_version': torch.__version__,
         'precision': 'float32/complex64',
         'checkpoint': checkpoint,
+        'history_mode': history_mode,
+        'offline_diagnostic': bool(history_mode != 'normal'),
+        'diagnostic_note': (
+            'normal official causal history'
+            if history_mode == 'normal' else
+            ('same checkpoint with CHM bypassed' if history_mode == 'bypass_chm'
+             else 'negative control using stale strictly-past history (newest completed frame skipped); '
+                  'never uses future frames and does not modify official evaluation state')
+        ),
         'model': {
             'param_count': int(sum(p.numel() for p in model.parameters())),
             'num_cascades': model.num_cascades,
@@ -251,15 +317,34 @@ def run_evaluate(
             'cg_lambda': model.cg_lambda,
             'history_length': model.history_length,
             'use_chm': model.use_chm,
+            'image_representation': model.image_representation,
+            'encoder_channels': list(model.encoder_channels),
+            'num_pool_layers': model.num_pool_layers,
+            'decoder_channels': list(model.decoder_channels),
+            'bottleneck_channels': model.bottleneck_channels,
+            'input_channels': model.input_channels,
+            'output_channels': model.output_channels,
+            'normalization': model.normalization,
+            'activation': model.activation,
+            'chm_cascade_indices': model.chm_cascade_indices,
+            'active_chm_cascades': list(model.active_chm_cascades),
             'patch_size': model.patch_size,
             'search_window': model.search_window,
             'topk': model.topk,
+            'similarity_type': model.similarity_type,
+            'selection_mode': model.selection_mode,
+            'similarity_threshold': model.similarity_threshold,
+            'relative_margin': model.relative_margin,
+            'max_candidates': model.max_candidates,
+            'temperature': model.temperature,
+            'confidence_temperature': model.confidence_temperature,
+            'use_match_confidence': model.use_match_confidence,
+            'threshold_warmup_enabled': model.threshold_warmup_enabled,
+            'threshold_warmup_start_ratio': model.threshold_warmup_start_ratio,
+            'threshold_warmup_end_ratio': model.threshold_warmup_end_ratio,
+            'threshold_warmup_start_threshold': model.threshold_warmup_start_threshold,
+            'patch_chunk_size': model.patch_chunk_size,
             'gate_alpha': gates,
-            'input_channels': model.input_channels,
-            'output_channels': model.output_channels,
-            'bottleneck_channels': model.BOTTLENECK_CHANNELS,
-            'encoder_channels': list(ENCODER_CHANNELS),
-            'decoder_channels': list(DECODER_CHANNELS),
             'fft_norm': model.fft_norm,
             'use_local_align': model.use_local_align,
             'use_temporal_router': model.use_temporal_router,
@@ -272,9 +357,23 @@ def run_evaluate(
             'calib_lines': cfg['data'].get('calib_lines', 16),
             'note': 'Z slices used as ordered proxy sequence for these example volumes',
         },
+        'metric_definitions': {
+            'hfen_log_filter': HFEN_FILTER_SPEC,
+            'gradient_mae': 'physical magnitude units: 0.5*(mean|dx(pred)-dx(gt)| + mean|dy(pred)-dy(gt)|)',
+            'nmse': 'sum((pred-gt)^2) / (sum(gt^2)+eps); nrmse remains sqrt(nmse)',
+        },
         'volumes': len(paths),
         'frames': int(total_frames),
         'metrics': {k: float(v) for k, v in aggregated.items()},
+        'metrics_first_frame': _finalize_group(
+            group_sums['first_frame'], group_counts['first_frame']
+        ),
+        'metrics_with_history': _finalize_group(
+            group_sums['with_history'], group_counts['with_history']
+        ),
+        'metrics_no_history': _finalize_group(
+            group_sums['no_history'], group_counts['no_history']
+        ),
         'resources': resources,
         'avg_frame_inference_ms': timing['avg_frame_inference_ms'],
         'per_volume': per_volume,

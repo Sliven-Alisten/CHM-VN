@@ -1,43 +1,58 @@
-"""StreamingCHM: causal per-frame MRI reconstruction with bottleneck CHM + CG DC."""
+"""StreamingCHM: causal per-frame MRI reconstruction with bottleneck CHM + CG DC.
+
+Supports two image representations:
+  * ``complex_ri``: dual-channel real/imaginary normalized U-Net input/output,
+    predicting a normalized complex residual ``z = x + delta_complex * scale``.
+  * ``magnitude``: legacy single-channel normalized magnitude residual with
+    phase preservation (kept for fair ablations).
+
+The spatial U-Net depth/channels are configurable (default CineVN-style
+``[16, 32, 64]`` with 2 pooling layers; legacy ``[16, 24, 32, 48]`` with
+3 pooling layers is reproducible through config).  Each cascade executes
+5 fixed-lambda (0.1) complex CG steps.  CHM is applied only at the bottleneck
+of enabled cascades (``chm_cascade_indices``) with adaptive candidate selection,
+explicit match confidence, and threshold warmup during training.
+"""
 
 from __future__ import annotations
 
 import math
+from contextlib import contextmanager
 
 import torch
 import torch.nn as nn
 
 from .cg import CG_DTYPE, complex_cg, relative_residual
-from .chm import CausalHistoryModel
+from .chm import CausalHistoryModel, _validate_common
 from .fft_sense import sense_adjoint, sense_forward
 from .history import StreamingState
-from .unet import BOTTLENECK_CHANNELS, SingleChannelDecoder, SingleChannelEncoder
+from .unet import (
+    UNetDecoder, UNetEncoder, canonical_activation, canonical_normalization, validate_unet_config,
+)
 
 
 CG_LAMBDA = 0.1  # fixed, non-learnable CG regularization weight
 MAX_CG_ITERATIONS = 5
+_CHM_STAT_KEYS = (
+    'similarity_mean', 'best_similarity_mean', 'best_similarity_p10',
+    'best_similarity_p50', 'best_similarity_p90', 'selected_count_mean',
+    'zero_match_ratio', 'match_confidence_mean', 'attention_entropy',
+    'history_injection_ratio',
+)
+
+
+@contextmanager
+def _no_autocast(device: torch.device):
+    """Keep complex conversion / CG in float32/complex64 even under AMP."""
+    if device.type == 'cuda' and torch.cuda.is_available():
+        with torch.cuda.amp.autocast(enabled=False):
+            yield
+    else:
+        yield
 
 
 class StreamingCHM(nn.Module):
-    """Causal streaming reconstruction model described in README.
-
-    Each Cascade:
-      1. magnitude |x_t^k| -> shared historyless single-channel encoder
-         (1->16->24->32->48, two residual blocks at the 48-ch bottleneck)
-      2. bottleneck feature -> cascade-specific CHM reading the same raw
-         bottleneck FIFO history of completed frames (each CHM has its own
-         history projection P_k and Q/K/V/router/gate parameters)
-      3. independent decoder -> single-channel delta magnitude -> scale
-         restored, phase-preserving complex z_t^k
-      4. complex CG solve (A^H A + 0.1 I) u = A^H y_t + 0.1 z_t^k, u0 = z_t^k,
-         at most `cg_iterations` (<=5) steps.
-
-    The shared encoder also encodes the final CG output magnitude (normalized
-    by the current measurement RMS scale) under no_grad to produce the single
-    detached bottleneck feature pushed once into the per-sample FIFO.
-    """
-
-    BOTTLENECK_CHANNELS = BOTTLENECK_CHANNELS
+    """Causal streaming reconstruction model described in README."""
 
     def __init__(
             self,
@@ -45,12 +60,31 @@ class StreamingCHM(nn.Module):
             cg_iterations: int = 5,
             history_length: int = 2,
             use_chm: bool = True,
-            input_channels: int = 1,
-            output_channels: int = 1,
+            image_representation: str = 'complex_ri',
+            encoder_channels=(16, 32, 64),
+            num_pool_layers: int = 2,
+            input_channels: int = 2,
+            output_channels: int = 2,
+            normalization: str = 'groupnorm',
+            activation: str = 'silu',
+            chm_cascade_indices: list[int] | tuple[int, ...] | None = None,
             patch_size: int = 3,
             search_window: int = 5,
             topk: int = 3,
+            similarity_type: str = 'cosine',
+            selection_mode: str = 'adaptive_threshold',
+            similarity_threshold: float = 0.60,
+            relative_margin: float = 0.10,
+            max_candidates: int = 4,
+            temperature: float = 0.10,
+            confidence_temperature: float = 0.10,
+            use_match_confidence: bool = True,
             gate_alpha_init: float = 0.01,
+            threshold_warmup_enabled: bool = True,
+            threshold_warmup_start_ratio: float = 0.05,
+            threshold_warmup_end_ratio: float = 0.20,
+            threshold_warmup_start_threshold: float = 0.0,
+            patch_chunk_size: int | None = 128,
             fft_norm: str = 'ortho',
             use_local_align: bool = True,
             use_temporal_router: bool = True,
@@ -58,41 +92,126 @@ class StreamingCHM(nn.Module):
             phase_eps: float = 1e-8,
     ):
         super().__init__()
-        if not isinstance(num_cascades, int) or num_cascades < 1:
+        if not isinstance(num_cascades, int) or isinstance(num_cascades, bool) or num_cascades < 1:
             raise ValueError(f'num_cascades must be an integer >= 1, got {num_cascades!r}')
-        if not isinstance(cg_iterations, int) or cg_iterations < 0 or cg_iterations > MAX_CG_ITERATIONS:
+        if not isinstance(cg_iterations, int) or isinstance(cg_iterations, bool) or not (
+                0 <= cg_iterations <= MAX_CG_ITERATIONS):
             raise ValueError(f'cg_iterations must be an integer in [0, {MAX_CG_ITERATIONS}], got {cg_iterations!r}')
-        if not isinstance(history_length, int) or history_length < 0:
+        if not isinstance(history_length, int) or isinstance(history_length, bool) or history_length < 0:
             raise ValueError(f'history_length must be a non-negative integer, got {history_length!r}')
-        if input_channels != 1:
-            raise ValueError('input_channels must be 1: U-Net consumes current-frame magnitude only')
-        if output_channels != 1:
-            raise ValueError('output_channels must be 1: U-Net predicts single-channel delta magnitude')
+        if image_representation not in ('magnitude', 'complex_ri'):
+            raise ValueError(
+                f"image_representation must be 'magnitude' or 'complex_ri', got {image_representation!r}"
+            )
+        if image_representation == 'complex_ri':
+            if input_channels != 2 or output_channels != 2:
+                raise ValueError(
+                    "complex_ri requires input_channels=2 and output_channels=2, got "
+                    f'{input_channels}/{output_channels}'
+                )
+        else:
+            if input_channels != 1 or output_channels != 1:
+                raise ValueError(
+                    "magnitude representation requires input_channels=1 and output_channels=1, got "
+                    f'{input_channels}/{output_channels}'
+                )
+        encoder_channels, num_pool_layers = validate_unet_config(
+            encoder_channels, num_pool_layers, input_channels, output_channels,
+        )
+        normalization = canonical_normalization(normalization)
+        activation = canonical_activation(activation)
         if use_chm and history_length < 1:
             raise ValueError('history_length must be >= 1 when use_chm=True')
-        if not isinstance(patch_size, int) or patch_size < 1:
+        if not isinstance(patch_size, int) or isinstance(patch_size, bool) or patch_size < 1:
             raise ValueError(f'patch_size must be a positive integer, got {patch_size!r}')
-        if not isinstance(search_window, int) or search_window < 1 or search_window % 2 == 0:
+        if not isinstance(search_window, int) or isinstance(search_window, bool) or \
+                search_window < 1 or search_window % 2 == 0:
             raise ValueError(f'search_window must be a positive odd integer, got {search_window!r}')
-        if not isinstance(topk, int) or topk < 1 or topk > search_window ** 2:
-            raise ValueError(f'topk must be in [1, search_window^2={search_window ** 2}], got {topk!r}')
+        _validate_common(
+            dim=encoder_channels[-1], patch_size=patch_size, search_window=search_window,
+            topk=topk, history_length=max(1, history_length),
+            max_candidates=max_candidates, similarity_type=similarity_type,
+            selection_mode=selection_mode, temperature=temperature,
+            confidence_temperature=confidence_temperature, relative_margin=relative_margin,
+            patch_chunk_size=patch_chunk_size,
+        )
+        if similarity_type == 'cosine' and not (-1.0 <= float(similarity_threshold) <= 1.0):
+            raise ValueError(
+                f'similarity_threshold must be in [-1, 1] for cosine similarity, got {similarity_threshold}'
+            )
+        if not math.isfinite(float(similarity_threshold)):
+            raise ValueError(f'similarity_threshold must be finite, got {similarity_threshold!r}')
+        if not math.isfinite(float(gate_alpha_init)) or float(gate_alpha_init) < 0:
+            raise ValueError(f'gate_alpha_init must be finite and >= 0, got {gate_alpha_init!r}')
         if fft_norm != 'ortho':
             raise ValueError(f"Only orthonormal FFT ('ortho') is supported, got fft_norm={fft_norm!r}")
-        if float(gate_alpha_init) < 0 or not torch.isfinite(torch.tensor(float(gate_alpha_init))):
-            raise ValueError(f'gate_alpha_init must be finite and >= 0, got {gate_alpha_init!r}')
         if float(phase_eps) <= 0:
             raise ValueError(f'phase_eps must be > 0, got {phase_eps!r}')
+        if not isinstance(threshold_warmup_enabled, bool):
+            raise ValueError('threshold_warmup_enabled must be boolean')
+        start_ratio = float(threshold_warmup_start_ratio)
+        end_ratio = float(threshold_warmup_end_ratio)
+        if not (0.0 <= start_ratio < 1.0) or not (0.0 < end_ratio <= 1.0) or start_ratio >= end_ratio:
+            raise ValueError(
+                'threshold warmup ratios must satisfy 0 <= start_ratio < end_ratio <= 1, '
+                f'got {start_ratio}, {end_ratio}'
+            )
+        start_thr = float(threshold_warmup_start_threshold)
+        if not math.isfinite(start_thr):
+            raise ValueError('threshold_warmup_start_threshold must be finite')
+        if similarity_type == 'cosine' and not (-1.0 <= start_thr <= 1.0):
+            raise ValueError('threshold_warmup_start_threshold must be in [-1, 1] for cosine similarity')
+
+        if chm_cascade_indices is None:
+            active_indices = list(range(num_cascades))
+            resolved_indices = None
+        else:
+            if not isinstance(chm_cascade_indices, (list, tuple)):
+                raise ValueError('chm_cascade_indices must be null or a list of cascade indices')
+            seen: set[int] = set()
+            for idx in chm_cascade_indices:
+                if isinstance(idx, bool) or not isinstance(idx, int):
+                    raise ValueError(f'chm_cascade_indices entries must be integers, got {chm_cascade_indices!r}')
+                if idx < 0 or idx >= num_cascades:
+                    raise ValueError(
+                        f'chm_cascade_indices entry {idx} out of range [0, {num_cascades - 1}]'
+                    )
+                if idx in seen:
+                    raise ValueError(f'Duplicate cascade index {idx} in chm_cascade_indices')
+                seen.add(idx)
+            active_indices = sorted(seen)
+            resolved_indices = list(active_indices)
 
         self.num_cascades = num_cascades
         self.cg_iterations = cg_iterations
         self.history_length = history_length
         self.use_chm = bool(use_chm)
-        self.input_channels = 1
-        self.output_channels = 1
+        self.image_representation = image_representation
+        self.encoder_channels = tuple(encoder_channels)
+        self.num_pool_layers = int(num_pool_layers)
+        self.input_channels = int(input_channels)
+        self.output_channels = int(output_channels)
+        self.normalization = normalization
+        self.activation = activation
+        self.chm_cascade_indices = resolved_indices
+        self.active_chm_cascades = active_indices if self.use_chm else []
         self.patch_size = patch_size
         self.search_window = search_window
         self.topk = topk
+        self.similarity_type = similarity_type
+        self.selection_mode = selection_mode
+        self.similarity_threshold = float(similarity_threshold)
+        self.relative_margin = float(relative_margin)
+        self.max_candidates = int(max_candidates)
+        self.temperature = float(temperature)
+        self.confidence_temperature = float(confidence_temperature)
+        self.use_match_confidence = bool(use_match_confidence)
         self.gate_alpha_init = float(gate_alpha_init)
+        self.threshold_warmup_enabled = bool(threshold_warmup_enabled)
+        self.threshold_warmup_start_ratio = start_ratio
+        self.threshold_warmup_end_ratio = end_ratio
+        self.threshold_warmup_start_threshold = start_thr
+        self.patch_chunk_size = patch_chunk_size
         self.fft_norm = fft_norm
         self.phase_eps = float(phase_eps)
         self.cg_lambda = CG_LAMBDA
@@ -100,28 +219,63 @@ class StreamingCHM(nn.Module):
         self.use_temporal_router = bool(use_temporal_router)
         self.use_gate = bool(use_gate)
 
-        # One shared encoder, independent decoder per cascade.
-        self.encoder = SingleChannelEncoder()
-        self.decoders = nn.ModuleList([SingleChannelDecoder() for _ in range(num_cascades)])
+        self.bottleneck_channels = int(self.encoder_channels[-1])
+        self.decoder_channels = tuple(
+            self.encoder_channels[level] for level in range(self.num_pool_layers - 1, -1, -1)
+        )
 
-        # Independent CHM per cascade (history read happens only at the bottleneck).
-        if self.use_chm:
+        # Shared encoder, independent decoder per cascade.
+        self.encoder = UNetEncoder(
+            input_channels=self.input_channels,
+            encoder_channels=self.encoder_channels,
+            num_pool_layers=self.num_pool_layers,
+            normalization=self.normalization,
+            activation=self.activation,
+        )
+        self.decoders = nn.ModuleList([
+            UNetDecoder(
+                encoder_channels=self.encoder_channels,
+                num_pool_layers=self.num_pool_layers,
+                output_channels=self.output_channels,
+                normalization=self.normalization,
+                activation=self.activation,
+            )
+            for _ in range(num_cascades)
+        ])
+
+        # Independent CHM only for active cascades.
+        if self.use_chm and self.active_chm_cascades:
             self.chms: nn.ModuleList | None = nn.ModuleList([
                 CausalHistoryModel(
-                    dim=self.BOTTLENECK_CHANNELS,
+                    dim=self.bottleneck_channels,
                     patch_size=patch_size,
                     search_window=search_window,
                     topk=topk,
                     history_length=history_length,
+                    similarity_type=similarity_type,
+                    selection_mode=selection_mode,
+                    similarity_threshold=similarity_threshold,
+                    relative_margin=relative_margin,
+                    max_candidates=max_candidates,
+                    temperature=temperature,
+                    confidence_temperature=confidence_temperature,
+                    use_match_confidence=use_match_confidence,
+                    patch_chunk_size=patch_chunk_size,
                     use_local_align=self.use_local_align,
                     use_temporal_router=self.use_temporal_router,
                     use_gate=self.use_gate,
                     gate_alpha_init=self.gate_alpha_init,
                 )
-                for _ in range(num_cascades)
+                for _ in self.active_chm_cascades
             ])
+            self._chm_map = {idx: chm for idx, chm in zip(self.active_chm_cascades, self.chms)}
         else:
             self.chms = None
+            self._chm_map = {}
+
+    @property
+    def history_enabled(self) -> bool:
+        return bool(self.use_chm and self.active_chm_cascades)
 
     @staticmethod
     def _normal_operator(
@@ -172,35 +326,95 @@ class StreamingCHM(nn.Module):
             raise ValueError(f'sequence_id length {len(ids)} does not match batch size {batch}')
         return ids
 
+    def resolve_chm_schedule(self, progress: float | None = None) -> dict:
+        """Resolve effective CHM selection/confidence schedule for a step.
+
+        ``progress=None`` (validation, inference) always uses the configured
+        target selection policy.  During training, ``progress`` in [0, 1] maps
+        to: fixed cosine Top-K before ``threshold_warmup_start_ratio``; linear
+        threshold/confidence ramp until ``threshold_warmup_end_ratio``; target
+        policy afterwards.
+        """
+        base = {
+            'selection_mode': self.selection_mode,
+            'similarity_type': self.similarity_type,
+            'selection_threshold': (
+                self.similarity_threshold if self.selection_mode == 'adaptive_threshold' else None
+            ),
+            'confidence_blend': 1.0 if self.use_match_confidence else 0.0,
+            'effective_similarity_threshold': (
+                self.similarity_threshold if self.selection_mode == 'adaptive_threshold' else None
+            ),
+            'stage': 'target' if self.selection_mode == 'adaptive_threshold' else 'fixed_topk',
+        }
+        if progress is None or not self.threshold_warmup_enabled or \
+                self.selection_mode != 'adaptive_threshold':
+            return base
+        p = max(0.0, min(1.0, float(progress)))
+        start = self.threshold_warmup_start_ratio
+        end = self.threshold_warmup_end_ratio
+        if p <= start:
+            return {
+                'selection_mode': 'fixed_topk',
+                'similarity_type': 'cosine' if self.similarity_type == 'cosine' else self.similarity_type,
+                'selection_threshold': None,
+                'confidence_blend': 0.0,
+                'effective_similarity_threshold': None,
+                'stage': 'warmup_fixed_topk',
+            }
+        if p < end:
+            frac = (p - start) / (end - start)
+            thr = self.threshold_warmup_start_threshold + frac * (
+                self.similarity_threshold - self.threshold_warmup_start_threshold
+            )
+            return {
+                'selection_mode': 'adaptive_threshold',
+                'similarity_type': self.similarity_type,
+                'selection_threshold': float(thr),
+                'confidence_blend': float(frac) if self.use_match_confidence else 0.0,
+                'effective_similarity_threshold': float(thr),
+                'stage': 'warmup_ramp',
+            }
+        return {**base, 'stage': 'target'}
+
     def _build_history_slots(
             self,
             snapshot: StreamingState,
             capacity: int,
             batch: int,
             device: torch.device,
+            lag: int = 0,
     ):
-        """Build fixed-length right-aligned history slots shared by all cascades.
+        """Build right-aligned history slots shared by all cascades.
 
-        Returns (features, valids) where features is a list of L tensors
-        [B, C, H, W] (zeros where a sample has no item in that slot) and valids
-        is a list of L bool tensors [B].  Missing older slots have valid=False.
-        Returns None when no sample has any history.
+        ``lag > 0`` is used only by the offline wrong-history negative-control
+        diagnostic: the newest ``lag`` completed frames are skipped, so only
+        strictly older (stale) past frames are exposed as history.
         """
         if capacity <= 0 or snapshot is None:
             return None
         if not any(len(q) > 0 for q in snapshot.histories):
             return None
-        first = next(item.feature for q in snapshot.histories for item in q)
+        usable_queues = [
+            (queue[:-lag] if lag > 0 else queue) for queue in snapshot.histories
+        ]
+        if not any(len(q) > 0 for q in usable_queues):
+            return None
+        first = next(item.feature for q in usable_queues for item in q)
         if first.ndim != 3:
             raise ValueError(f'Stored history feature must be [C,H,W], got {tuple(first.shape)}')
         channels, height, width = first.shape
+        if channels != self.bottleneck_channels:
+            raise ValueError(
+                f'Stored history feature has {channels} channels, expected {self.bottleneck_channels}'
+            )
         dtype = first.dtype
         features: list[torch.Tensor] = []
         valids: list[torch.Tensor] = []
         for slot in range(capacity):
             feat = torch.zeros((batch, channels, height, width), dtype=dtype, device=device)
             valid = torch.zeros((batch,), dtype=torch.bool, device=device)
-            for i, queue in enumerate(snapshot.histories):
+            for i, queue in enumerate(usable_queues):
                 idx = slot - (capacity - len(queue))
                 if 0 <= idx < len(queue):
                     stored = queue[idx].feature
@@ -215,6 +429,23 @@ class StreamingCHM(nn.Module):
             valids.append(valid)
         return features, valids
 
+    def _build_encoder_input(self, x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+        """Build the normalized U-Net input with the configured representation."""
+        batch = x.shape[0]
+        scale_f = scale.to(torch.float32)
+        if self.image_representation == 'complex_ri':
+            x_c = x.to(torch.complex64)
+            x_norm = x_c / scale_f.view(batch, 1, 1)
+            return torch.stack([x_norm.real, x_norm.imag], dim=1)
+        mag = x.abs().to(torch.float32).unsqueeze(1)
+        return mag / scale_f
+
+    @staticmethod
+    def state_has_usable_history(state: StreamingState | None, lag: int = 0) -> bool:
+        if state is None or not state.histories:
+            return False
+        return any(len(queue) - int(lag) > 0 for queue in state.histories)
+
     def step(
             self,
             y_t: torch.Tensor,
@@ -225,26 +456,18 @@ class StreamingCHM(nn.Module):
             valid: bool | torch.Tensor = True,
             sequence_id: int | list[int] | torch.Tensor = 0,
             return_diagnostics: bool = False,
+            warmup_progress: float | None = None,
+            bypass_chm: bool = False,
+            history_lag: int = 0,
     ) -> tuple:
         """Reconstruct one frame given the FIFO snapshot of completed frames.
 
-        Args:
-            y_t: Measured k-space [B, C, H, W] complex64.
-            mask_t: Sampling mask [B, 1, H, W] or broadcastable real tensor.
-            sens_t: Coil sensitivity maps [B, C, H, W] complex64.
-            state: Read-only FIFO snapshot; not mutated. None starts empty.
-            frame_id: Frame index in the sequence.
-            valid: Bool or bool tensor [B]; invalid samples are computed but
-                never pushed into the FIFO.
-            sequence_id: Scalar or per-sample sequence ids; changing a sample's
-                sequence id clears its FIFO before this frame.
-            return_diagnostics: If True, also return a dict of detached scalars
-                (last-cascade CG linear-system relative residual, gate mean/std
-                when gate was active, alpha mean/std). Default False is unchanged.
-
-        Returns:
-            (x_t, new_state) normally, or (x_t, new_state, diagnostics) when
-            `return_diagnostics=True`.
+        Extra diagnostic options:
+          * ``bypass_chm=True`` forces the same checkpoint to skip CHM injection
+            and history writes (offline bypass diagnostic).
+          * ``history_lag > 0`` skips the newest completed frames when building
+            history slots (offline wrong/stale-history negative control; only
+            strictly causal past frames are ever used).
         """
         if y_t.ndim != 4 or not torch.is_complex(y_t):
             raise ValueError(f'y_t must be complex [B, C, H, W], got {tuple(y_t.shape)} dtype={y_t.dtype}')
@@ -268,26 +491,38 @@ class StreamingCHM(nn.Module):
             raise ValueError('y_t, mask_t and sens_t must be on the same device')
         if mask_t.dtype != torch.bool and not torch.isfinite(mask_t).all():
             raise ValueError('mask_t contains non-finite values')
+        if not isinstance(history_lag, int) or isinstance(history_lag, bool) or history_lag < 0:
+            raise ValueError(f'history_lag must be a non-negative integer, got {history_lag!r}')
         mask_f = mask_t.to(dtype=y_t.real.dtype)
 
         batch = y_t.shape[0]
-        valid_flags = self._normalize_valid(valid, batch, y_t.device)
+        if isinstance(valid, (bool, int)):
+            valid_list = [bool(valid)] * batch
+        else:
+            valid_flags = self._normalize_valid(valid, batch, y_t.device)
+            valid_list = [bool(v) for v in valid_flags.detach().to('cpu').tolist()]
         seq_ids = self._normalize_sequence_ids(sequence_id, batch)
+        use_chm_effective = bool(self.history_enabled and not bypass_chm)
+        capacity = self.history_length if use_chm_effective else 0
+        lag = int(history_lag) if use_chm_effective else 0
+        store_capacity = capacity + lag if use_chm_effective else 0
 
-        capacity = self.history_length if self.use_chm else 0
-        if self.use_chm:
+        if use_chm_effective:
             if state is None:
-                state = StreamingState(capacity=capacity)
+                state = StreamingState(capacity=store_capacity)
             if state.batch_size not in (0, batch):
                 raise ValueError(
                     f'State batch size {state.batch_size} does not match current batch size {batch}'
                 )
-            if state.capacity != capacity:
+            if state.capacity != store_capacity:
                 raise ValueError(
-                    f'State capacity {state.capacity} does not match model history_length {capacity}'
+                    f'State capacity {state.capacity} does not match model storage capacity '
+                    f'{store_capacity} (history_length={capacity}, lag={lag})'
                 )
-            snapshot = state.snapshot(batch, seq_ids, capacity=capacity)
-            slots = self._build_history_slots(snapshot, capacity, batch, y_t.device)
+            snapshot = state.snapshot(batch, seq_ids, capacity=store_capacity)
+            slots = self._build_history_slots(
+                snapshot, capacity, batch, y_t.device, lag=lag,
+            )
         else:
             snapshot = StreamingState(
                 capacity=self.history_length,
@@ -296,55 +531,81 @@ class StreamingCHM(nn.Module):
             )
             slots = None
 
-        ahy = sense_adjoint(y_t, sens_t, mask_f, norm=self.fft_norm)  # [B, H, W]
-        # Measurement RMS scale, reduced per sample over spatial dims and detached.
+        ahy = sense_adjoint(y_t, sens_t, mask_f, norm=self.fft_norm)  # [B, H, W] complex64
+        # Measurement RMS scale, reduced per sample over H/W, shared by real/imag.
         scale = (
             ahy.abs().square().mean(dim=(-2, -1), keepdim=True)
             .sqrt()
             .clamp_min(1e-6)
             .detach()
             .unsqueeze(1)
+            .to(torch.float32)
         )  # [B, 1, 1, 1]
 
-        x = ahy
-        gate_first_moments: list[float] = []
-        gate_second_moments: list[float] = []
+        schedule = self.resolve_chm_schedule(warmup_progress)
+        chm_kwargs = {
+            'selection_mode': schedule['selection_mode'],
+            'similarity_type': schedule['similarity_type'],
+            'similarity_threshold': schedule['selection_threshold'],
+            'relative_margin': self.relative_margin,
+            'max_candidates': self.max_candidates,
+            'temperature': self.temperature,
+            'confidence_blend': schedule['confidence_blend'],
+        }
+        x = ahy.to(torch.complex64)
+        chm_stats_by_cascade: dict[int, dict] = {}
+        last_z = x
         for k in range(self.num_cascades):
-            mag = x.abs().unsqueeze(1)  # [B, 1, H, W]
-            bottleneck, skips = self.encoder(mag / scale)
+            enc_input = self._build_encoder_input(x, scale)
+            bottleneck, skips = self.encoder(enc_input)
             feat = bottleneck
-            if self.use_chm and slots is not None:
+            if use_chm_effective and slots is not None and k in self._chm_map:
+                chm = self._chm_map[k]
                 if return_diagnostics:
-                    feat, chm_stats = self.chms[k](bottleneck, slots[0], slots[1], return_stats=True)  # type: ignore[index]
-                    gate_t = chm_stats.get('gate')
-                    if gate_t is not None:
-                        g_f = gate_t.detach().float()
-                        gate_first_moments.append(float(g_f.mean()))
-                        gate_second_moments.append(float(g_f.square().mean()))
+                    with _no_autocast(y_t.device):
+                        feat, chm_stats = chm(
+                            bottleneck, slots[0], slots[1], return_stats=True, **chm_kwargs,
+                        )
+                    chm_stats_by_cascade[k] = chm_stats
                 else:
-                    feat = self.chms[k](bottleneck, slots[0], slots[1])  # type: ignore[index]
-            delta_mag = self.decoders[k](feat, skips) * scale
-            mag_z = (mag + delta_mag).clamp_min(0.0)
-            z = mag_z[:, 0] * x / (x.abs() + self.phase_eps)
-            rhs = ahy + CG_LAMBDA * z
-            x = complex_cg(
-                lambda v: self._normal_operator(v, sens_t, mask_f, self.fft_norm),
-                rhs=rhs,
-                x0=z,
-                steps=self.cg_iterations,
-            )
+                    with _no_autocast(y_t.device):
+                        feat = chm(bottleneck, slots[0], slots[1], **chm_kwargs)
+            delta = self.decoders[k](feat, skips)
+            with _no_autocast(y_t.device):
+                if self.image_representation == 'complex_ri':
+                    delta_re = delta[:, 0].to(torch.float32)
+                    delta_im = delta[:, 1].to(torch.float32)
+                    delta_complex = torch.complex(delta_re, delta_im)
+                    scale_b = scale.to(torch.float32).view(batch, 1, 1)
+                    z = (x.to(torch.complex64) + delta_complex * scale_b).to(torch.complex64)
+                else:
+                    mag = x.abs().to(torch.float32).unsqueeze(1)
+                    delta_mag = delta.to(torch.float32) * scale
+                    mag_z = (mag + delta_mag).clamp_min(0.0)
+                    z = (
+                        mag_z[:, 0] * x.to(torch.complex64)
+                        / (x.abs().to(torch.float32) + self.phase_eps)
+                    ).to(torch.complex64)
+                rhs = (ahy + CG_LAMBDA * z).to(torch.complex64)
+                x = complex_cg(
+                    lambda v: self._normal_operator(v, sens_t, mask_f, self.fft_norm),
+                    rhs=rhs,
+                    x0=z,
+                    steps=self.cg_iterations,
+                )
+                last_z = z
 
-        if self.use_chm and capacity > 0:
-            if bool(valid_flags.any()):
-                # Shared encoder history write: no_grad, one detached bottleneck
-                # feature per frame, pushed once per valid sample.
+        if use_chm_effective and capacity > 0:
+            if any(valid_list):
+                # Shared encoder history write: final CG output encoded with the
+                # same representation and normalization, detached, pushed once.
                 with torch.no_grad():
-                    final_mag = x.detach().abs().unsqueeze(1) / scale
-                    final_feat = self.encoder.encode_bottleneck(final_mag)
+                    final_input = self._build_encoder_input(x.detach(), scale)
+                    final_feat = self.encoder.encode_bottleneck(final_input)
                 final_feat = final_feat.detach()
                 new_state = snapshot
                 for i in range(batch):
-                    if bool(valid_flags[i]):
+                    if valid_list[i]:
                         new_state = new_state.push_sample(
                             i, int(frame_id), seq_ids[i], final_feat[i].detach(),
                         )
@@ -355,23 +616,81 @@ class StreamingCHM(nn.Module):
 
         if return_diagnostics:
             with torch.no_grad():
-                lin_res = self.linear_system_residual(x, ahy, z, sens_t, mask_f)  # [B] detached
-                lin_res_mean = float(lin_res.float().mean())
-            alphas = [float(chm.alpha.detach().cpu()) for chm in self.chms] if self.chms is not None else []
-            if alphas:
-                alpha_mean = sum(alphas) / len(alphas)
-                alpha_std = math.sqrt(sum((a - alpha_mean) ** 2 for a in alphas) / len(alphas))
-            else:
-                alpha_mean = None
-                alpha_std = None
-            if gate_first_moments:
-                n_g = len(gate_first_moments)
-                gate_mean = sum(gate_first_moments) / n_g
-                gate_var = max(sum(gate_second_moments) / n_g - gate_mean * gate_mean, 0.0)
-                gate_std = math.sqrt(gate_var)
-            else:
-                gate_mean = None
-                gate_std = None
+                lin_res = self.linear_system_residual(x, ahy, last_z, sens_t, mask_f)
+                lin_res_mean_t = lin_res.float().mean()
+                if self.chms is not None and len(self.chms) > 0:
+                    alphas_t = torch.stack([
+                        chm.alpha.detach().to(torch.float32) for chm in self.chms
+                    ])
+                    alpha_mean_t = alphas_t.mean()
+                    alpha_std_t = alphas_t.std(unbiased=False)
+                else:
+                    alphas_t = None
+                    alpha_mean_t = None
+                    alpha_std_t = None
+                gate_means = []
+                gate_seconds = []
+                for st in chm_stats_by_cascade.values():
+                    gm = st.get('gate_mean')
+                    gs = st.get('gate_std')
+                    if gm is not None and gs is not None:
+                        gm = gm.detach().to(torch.float32)
+                        gs = gs.detach().to(torch.float32)
+                        gate_means.append(gm)
+                        gate_seconds.append(gm.square() + gs.square())
+                if gate_means:
+                    gm_stack = torch.stack(gate_means)
+                    gs_stack = torch.stack(gate_seconds)
+                    gate_mean_t = gm_stack.mean()
+                    gate_var_t = (gs_stack.mean() - gate_mean_t.square()).clamp_min(0.0)
+                    gate_std_t = gate_var_t.sqrt()
+                else:
+                    gate_mean_t = None
+                    gate_std_t = None
+                # Gather all legacy diagnostic scalars in one GPU->CPU transfer.
+                scalar_parts = [lin_res_mean_t.reshape(1)]
+                if gate_mean_t is not None:
+                    scalar_parts.extend([gate_mean_t.reshape(1), gate_std_t.reshape(1)])
+                if alpha_mean_t is not None:
+                    scalar_parts.extend([alpha_mean_t.reshape(1), alpha_std_t.reshape(1)])
+                if alphas_t is not None:
+                    scalar_parts.append(alphas_t.reshape(-1))
+                scalar_vals = torch.cat(scalar_parts).detach().to('cpu').tolist()
+                pos = 0
+                lin_res_mean = float(scalar_vals[pos]); pos += 1
+                if gate_mean_t is not None:
+                    gate_mean = float(scalar_vals[pos]); gate_std = float(scalar_vals[pos + 1]); pos += 2
+                else:
+                    gate_mean = None; gate_std = None
+                if alpha_mean_t is not None:
+                    alpha_mean = float(scalar_vals[pos]); alpha_std = float(scalar_vals[pos + 1]); pos += 2
+                else:
+                    alpha_mean = None; alpha_std = None
+                if alphas_t is not None:
+                    n_alpha = int(alphas_t.numel())
+                    gate_alpha = [float(v) for v in scalar_vals[pos:pos + n_alpha]]
+                    pos += n_alpha
+                else:
+                    gate_alpha = []
+            aggregated: dict[str, object] = {}
+            cascade_stats: dict[str, dict] = {}
+            for k, st in chm_stats_by_cascade.items():
+                entry = {}
+                for key in _CHM_STAT_KEYS + ('gate_mean', 'gate_std'):
+                    value = st.get(key)
+                    entry[key] = (
+                        None if value is None else value.detach().to(torch.float32)
+                    )
+                entry['effective_similarity_threshold'] = schedule['effective_similarity_threshold']
+                cascade_stats[str(k)] = entry
+            for key in _CHM_STAT_KEYS:
+                vals = [st.get(key) for st in chm_stats_by_cascade.values() if st.get(key) is not None]
+                if vals:
+                    aggregated[key] = torch.stack(
+                        [v.detach().to(torch.float32) for v in vals]
+                    ).mean()
+                else:
+                    aggregated[key] = None
             diag = {
                 'linear_system_relative_residual': lin_res,
                 'linear_system_relative_residual_mean': lin_res_mean,
@@ -379,7 +698,12 @@ class StreamingCHM(nn.Module):
                 'gate_std': gate_std,
                 'alpha_mean': alpha_mean,
                 'alpha_std': alpha_std,
-                'gate_alpha': alphas,
+                'gate_alpha': gate_alpha,
+                'effective_similarity_threshold': schedule['effective_similarity_threshold'],
+                'chm_stage': schedule['stage'],
+                'warmup_progress': None if warmup_progress is None else float(warmup_progress),
+                'chm_cascade_stats': cascade_stats,
+                **aggregated,
             }
             return x, new_state, diag
 
@@ -392,19 +716,9 @@ class StreamingCHM(nn.Module):
             sens: torch.Tensor,
             sequence_id: int | list[int] | torch.Tensor = 0,
             valid_mask: torch.Tensor | None = None,
+            warmup_progress: float | None = None,
     ) -> torch.Tensor:
-        """Reconstruct a full sequence strictly in causal order via repeated `step`.
-
-        Args:
-            y: [B, T, C, H, W] complex64 measured k-space.
-            mask: [B, T, 1, H, W] (or [B, T, H, W]) real sampling mask.
-            sens: [B, T, C, H, W] complex64 coil sensitivities.
-            sequence_id: Scalar or per-sample sequence identifiers.
-            valid_mask: Optional bool [B, T]; invalid frames do not enter FIFO.
-
-        Returns:
-            Complex reconstruction [B, T, H, W].
-        """
+        """Reconstruct a full sequence strictly in causal order via repeated `step`."""
         if y.ndim != 5:
             raise ValueError(f'y must be [B, T, C, H, W], got {tuple(y.shape)}')
         if sens.shape != y.shape:
@@ -434,6 +748,7 @@ class StreamingCHM(nn.Module):
                 frame_id=ti,
                 valid=valid_mask[:, ti],
                 sequence_id=seq_ids,
+                warmup_progress=warmup_progress,
             )
             outputs.append(x_t)
         return torch.stack(outputs, dim=1)

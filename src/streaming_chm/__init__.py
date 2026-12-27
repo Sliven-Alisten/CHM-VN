@@ -5,7 +5,10 @@ from .chm import CausalHistoryModel, LocalStateAlign, TemporalRouter
 from .fft_sense import estimate_sens_from_kspace, fft2c, ifft2c, sense_adjoint, sense_forward
 from .history import FrameHistory, StreamingState
 from .model import CG_LAMBDA, StreamingCHM
-from .unet import BOTTLENECK_CHANNELS, SingleChannelDecoder, SingleChannelEncoder
+from .unet import (
+    BOTTLENECK_CHANNELS, ResidualConvBlock, SingleChannelDecoder, SingleChannelEncoder,
+    UNetDecoder, UNetEncoder,
+)
 
 __all__ = [
     'BOTTLENECK_CHANNELS',
@@ -14,11 +17,14 @@ __all__ = [
     'CausalHistoryModel',
     'FrameHistory',
     'LocalStateAlign',
+    'ResidualConvBlock',
     'SingleChannelDecoder',
     'SingleChannelEncoder',
     'StreamingCHM',
     'StreamingState',
     'TemporalRouter',
+    'UNetDecoder',
+    'UNetEncoder',
     'complex_cg',
     'estimate_sens_from_kspace',
     'fft2c',

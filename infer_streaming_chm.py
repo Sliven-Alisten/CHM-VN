@@ -1,7 +1,7 @@
 """Run CHM-VN streaming inference and save predicted magnitudes + metrics.
 
 Example:
-    python infer_streaming_chm.py --checkpoint runs/streaming_chm/checkpoints/best.pt --split test --device cuda
+    python infer_streaming_chm.py --checkpoint runs/streaming_chm/checkpoints/best_psnr.pt --split test --device cuda
 """
 
 from __future__ import annotations
@@ -33,6 +33,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--max-volumes', type=int, default=None, help='Limit number of inference volumes')
     parser.add_argument('--save-preds', type=str, default='runs/streaming_chm/infer_preds',
                         help='Directory to save predicted magnitudes (.pt per volume)')
+    parser.add_argument('--history-mode', choices=['normal', 'bypass_chm', 'wrong_history'], default='normal',
+                        help='History diagnostic mode: normal / bypass_chm / wrong_history (offline)')
     parser.add_argument('--output', type=str, default='runs/streaming_chm/infer_metrics.json',
                         help='Write JSON summary to this path')
     return parser
@@ -55,6 +57,7 @@ def main(argv: list[str] | None = None) -> int:
         save_preds=args.save_preds,
         output=args.output,
         overrides=overrides,
+        history_mode=args.history_mode,
     )
 
 

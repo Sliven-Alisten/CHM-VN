@@ -1,7 +1,7 @@
 """Evaluate the CHM-VN model with streaming per-frame inference and resource logging.
 
 Example:
-    python evaluate_streaming_chm.py --checkpoint runs/streaming_chm/checkpoints/best.pt --split test --device cuda
+    python evaluate_streaming_chm.py --checkpoint runs/streaming_chm/checkpoints/best_psnr.pt --split test --device cuda
 """
 
 from __future__ import annotations
@@ -31,6 +31,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--split', choices=['train', 'val', 'test'], default='test', help='Split when --files is not given')
     parser.add_argument('--max-volumes', type=int, default=None, help='Limit number of evaluated volumes')
     parser.add_argument('--save-preds', type=str, default=None, help='Directory to save predicted magnitudes')
+    parser.add_argument('--history-mode', choices=['normal', 'bypass_chm', 'wrong_history'], default='normal',
+                        help='History diagnostic mode: normal / bypass_chm / wrong_history (offline)')
     parser.add_argument('--output', type=str, default=None, help='Write JSON summary to this path')
     return parser
 
@@ -52,6 +54,7 @@ def main(argv: list[str] | None = None) -> int:
         save_preds=args.save_preds,
         output=args.output,
         overrides=overrides,
+        history_mode=args.history_mode,
     )
 
 

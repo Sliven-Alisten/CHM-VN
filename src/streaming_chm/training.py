@@ -1,4 +1,4 @@
-"""Training and validation loop for the streamlined CHM-VN model."""
+"""Training and validation loop for the CHM-VN streaming model."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import json
 import math
 import random
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +21,20 @@ from .evaluation import summarize_timing
 from .losses import magnitude_l1_loss, streaming_chm_loss
 from .metrics import summarize_metrics
 from .prepare import prepare_volume
+
+
+_CHM_STAT_KEYS = (
+    'similarity_mean', 'best_similarity_mean', 'best_similarity_p10',
+    'best_similarity_p50', 'best_similarity_p90', 'selected_count_mean',
+    'zero_match_ratio', 'match_confidence_mean', 'attention_entropy',
+    'history_injection_ratio',
+)
+_CASCADE_STAT_KEYS = _CHM_STAT_KEYS + ('gate_mean', 'gate_std')
+_LOSS_KEYS = (
+    'l1_loss', 'ssim_loss', 'dc_loss', 'gradient_loss',
+    'weighted_l1_loss', 'weighted_ssim_loss', 'weighted_dc_loss',
+    'weighted_gradient_loss', 'total_loss',
+)
 
 
 def _alpha_stats(model) -> tuple[list[float], float | None, float | None]:
@@ -129,17 +144,12 @@ def _save_checkpoint(
 
 
 def _validate(model, paths: list[Path], cfg: dict, device: torch.device) -> dict:
-    """Validation with equal valid-frame averaging and per-frame inference timing.
-
-    Losses/metrics match training definitions. Timing measures full `model.step`
-    (eval + no_grad, fresh FIFO per sequence, pre-sliced inputs on device, excluding
-    H5 I/O, mask/sens preparation, metrics and loss computation) and includes each
-    sequence's first frame in `avg_frame_inference_ms`.
-    """
+    """Validation with equal valid-frame averaging and per-frame inference timing."""
     trainer_cfg = cfg['trainer']
     l1_weight = float(trainer_cfg['l1_weight'])
     ssim_weight = float(trainer_cfg['ssim_weight'])
     lambda_dc = float(trainer_cfg['lambda_dc'])
+    lambda_grad = float(trainer_cfg.get('lambda_grad', 0.0))
     model.eval()
     sums: dict[str, float] = {}
     residual_energy = 0.0
@@ -188,13 +198,14 @@ def _validate(model, paths: list[Path], cfg: dict, device: torch.device) -> dict
                 l1_weight=l1_weight,
                 ssim_weight=ssim_weight,
                 lambda_dc=lambda_dc,
+                lambda_grad=lambda_grad,
                 fft_norm=model.fft_norm,
             )
             norm_l1 = float(magnitude_l1_loss(x_pred, target).item())
             for k, v in metrics.items():
                 sums[k] = sums.get(k, 0.0) + float(v) * t
             sums['mag_l1_norm'] = sums.get('mag_l1_norm', 0.0) + norm_l1 * t
-            for k in ('l1_loss', 'ssim_loss', 'dc_loss', 'total_loss'):
+            for k in _LOSS_KEYS:
                 sums[k] = sums.get(k, 0.0) + float(loss_parts[k].item()) * t
             residual_energy += float(loss_parts['residual_energy'].item())
             measured_energy += float(loss_parts['measured_energy'].item())
@@ -207,6 +218,18 @@ def _validate(model, paths: list[Path], cfg: dict, device: torch.device) -> dict
         out['first_frame_ms'] = timing['first_frame_ms']
         out['steady_frame_ms'] = timing['steady_frame_ms']
     return out
+
+
+def _avg_tensor_or_none(total, count: int):
+    if total is None or count <= 0:
+        return None
+    return float((total.detach().float() / float(count)).item())
+
+
+def _avg_float_or_none(total: float, count: int):
+    if count <= 0:
+        return None
+    return float(total / float(count))
 
 
 def run_train(cfg: dict) -> int:
@@ -241,7 +264,11 @@ def run_train(cfg: dict) -> int:
     param_count = sum(p.numel() for p in model.parameters())
     print(f'[model] device={device} params={param_count} cascades={model.num_cascades} '
           f'cg_iterations={model.cg_iterations} cg_lambda={model.cg_lambda} '
-          f'use_chm={model.use_chm} history_length={model.history_length}', flush=True)
+          f'use_chm={model.use_chm} representation={model.image_representation} '
+          f'encoder_channels={list(model.encoder_channels)} pools={model.num_pool_layers} '
+          f'history_length={model.history_length} chm_cascades={model.active_chm_cascades} '
+          f'similarity={model.similarity_type}/{model.selection_mode} '
+          f'threshold={model.similarity_threshold} amp={bool(trainer_cfg.get("amp", False))}', flush=True)
 
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -249,6 +276,8 @@ def run_train(cfg: dict) -> int:
         weight_decay=float(trainer_cfg['weight_decay']),
     )
     scheduler, sched_info = build_scheduler(optimizer, total_updates, trainer_cfg)
+    use_amp = bool(trainer_cfg.get('amp', False)) and device.type == 'cuda'
+    scaler = torch.cuda.amp.GradScaler(enabled=use_amp) if device.type == 'cuda' else None
 
     start_epoch = 0
     global_step = 0
@@ -281,15 +310,18 @@ def run_train(cfg: dict) -> int:
     l1_weight = float(trainer_cfg['l1_weight'])
     ssim_weight = float(trainer_cfg['ssim_weight'])
     lambda_dc = float(trainer_cfg['lambda_dc'])
+    lambda_grad = float(trainer_cfg.get('lambda_grad', 0.0))
     grad_clip = float(trainer_cfg['grad_clip'])
     log_every = int(trainer_cfg['log_every'])
+    grad_diag_interval = int(trainer_cfg.get('grad_diag_interval', 0))
+    device_zero = torch.zeros((), device=device, dtype=torch.float32)
 
     for epoch in range(start_epoch, epochs):
         model.train()
         order = list(train_paths)
         random.Random(seed + epoch).shuffle(order)
         t_epoch = time.perf_counter()
-        epoch_loss_sums = {'l1_loss': 0.0, 'ssim_loss': 0.0, 'dc_loss': 0.0, 'total_loss': 0.0}
+        epoch_loss_sums = {k: 0.0 for k in _LOSS_KEYS}
         epoch_residual_energy = 0.0
         epoch_measured_energy = 0.0
         epoch_lin_res_sum = 0.0
@@ -301,6 +333,15 @@ def run_train(cfg: dict) -> int:
         grad_norm_max = 0.0
         clip_ratio_sum = 0.0
         lr_last = float(optimizer.param_groups[0]['lr'])
+        epoch_stat_sums = {key: 0.0 for key in _CHM_STAT_KEYS}
+        epoch_stat_weight = 0
+        epoch_thr_sum = 0.0
+        epoch_thr_count = 0
+        epoch_cascade_sums: dict[str, dict[str, float]] = {}
+        epoch_cascade_weights: dict[str, int] = {}
+        epoch_grad_image_sum = 0.0
+        epoch_grad_dc_sum = 0.0
+        epoch_grad_diag_count = 0
 
         for vi, path in enumerate(order):
             volume_id, y, mask, sens, target = prepare_volume(path, cfg, device, epoch=epoch)
@@ -309,25 +350,46 @@ def run_train(cfg: dict) -> int:
                 raise RuntimeError(f'Volume {path} has no frames')
             optimizer.zero_grad(set_to_none=True)
             state = None
-            vol_loss_sums = {'l1_loss': 0.0, 'ssim_loss': 0.0, 'dc_loss': 0.0, 'total_loss': 0.0}
-            vol_residual_energy = 0.0
-            vol_measured_energy = 0.0
+            vol_loss_sums = {k: device_zero.clone() for k in _LOSS_KEYS}
+            vol_residual_energy = device_zero.clone()
+            vol_measured_energy = device_zero.clone()
             vol_lin_res_sum = 0.0
             vol_gate_mean_sum = 0.0
             vol_gate_std_sum = 0.0
             vol_gate_frames = 0
+            history_frames = 0
+            vol_stat_sums: dict[str, torch.Tensor | None] = {key: None for key in _CHM_STAT_KEYS}
+            vol_cascade_sums: dict[str, dict[str, torch.Tensor | None]] = {}
+            vol_cascade_counts: dict[str, int] = {}
+            vol_thr_sum = 0.0
+            vol_thr_count = 0
+            vol_chm_stage = None
+            vol_grad_image = None
+            vol_grad_dc = None
+            vol_max_abs = 0.0
+            warmup_progress = min(1.0, max(0.0, float(global_step) / float(max(total_updates, 1))))
+
             for ti in range(t):
-                x_t, state, step_diag = model.step(
-                    y[:, ti], mask[:, ti], sens[:, ti], state=state,
-                    frame_id=ti, valid=True, sequence_id=0,
-                    return_diagnostics=True,
-                )
+                if use_amp:
+                    with torch.cuda.amp.autocast(enabled=True):
+                        x_t, state, step_diag = model.step(
+                            y[:, ti], mask[:, ti], sens[:, ti], state=state,
+                            frame_id=ti, valid=True, sequence_id=0,
+                            return_diagnostics=True, warmup_progress=warmup_progress,
+                        )
+                else:
+                    x_t, state, step_diag = model.step(
+                        y[:, ti], mask[:, ti], sens[:, ti], state=state,
+                        frame_id=ti, valid=True, sequence_id=0,
+                        return_diagnostics=True, warmup_progress=warmup_progress,
+                    )
                 loss_parts = streaming_chm_loss(
                     x_t, target[:, ti], y[:, ti], mask[:, ti], sens[:, ti],
                     valid_mask=None,
                     l1_weight=l1_weight,
                     ssim_weight=ssim_weight,
                     lambda_dc=lambda_dc,
+                    lambda_grad=lambda_grad,
                     fft_norm=model.fft_norm,
                 )
                 loss = loss_parts['total_loss']
@@ -335,54 +397,163 @@ def run_train(cfg: dict) -> int:
                     raise RuntimeError(
                         f'Non-finite total loss at epoch {epoch + 1}, volume {volume_id}, frame {ti}'
                     )
+
+                # Optional low-frequency shared-encoder gradient diagnostics.
+                compute_grad_diag = (
+                    grad_diag_interval > 0 and not use_amp
+                    and (global_step % grad_diag_interval == 0)
+                    and ti == min(1, t - 1)
+                )
+                if compute_grad_diag:
+                    shared_params = [
+                        p for name, p in model.named_parameters()
+                        if name.startswith('encoder.') and p.requires_grad
+                    ]
+                    image_loss = (
+                        loss_parts['weighted_l1_loss'] + loss_parts['weighted_ssim_loss']
+                        + loss_parts['weighted_gradient_loss']
+                    )
+                    dc_component = loss_parts['weighted_dc_loss']
+                    if shared_params:
+                        img_grads = torch.autograd.grad(
+                            image_loss / float(t), shared_params,
+                            retain_graph=True, allow_unused=True,
+                        )
+                        dc_grads = torch.autograd.grad(
+                            dc_component / float(t), shared_params,
+                            retain_graph=True, allow_unused=True,
+                        )
+                        img_sq = torch.zeros((), device=device)
+                        for g in img_grads:
+                            if g is not None:
+                                img_sq = img_sq + g.detach().float().pow(2).sum()
+                        dc_sq = torch.zeros((), device=device)
+                        for g in dc_grads:
+                            if g is not None:
+                                dc_sq = dc_sq + g.detach().float().pow(2).sum()
+                        vol_grad_image = img_sq.sqrt()
+                        vol_grad_dc = dc_sq.sqrt()
+
                 # Average gradient over all valid frames of the volume.
-                (loss / float(t)).backward()
-                for k in vol_loss_sums:
-                    vol_loss_sums[k] += float(loss_parts[k].detach().item())
-                vol_residual_energy += float(loss_parts['residual_energy'].item())
-                vol_measured_energy += float(loss_parts['measured_energy'].item())
+                if use_amp and scaler is not None:
+                    scaler.scale(loss / float(t)).backward()
+                else:
+                    (loss / float(t)).backward()
+                for k in _LOSS_KEYS:
+                    vol_loss_sums[k] = vol_loss_sums[k] + loss_parts[k].detach().float()
+                vol_residual_energy = vol_residual_energy + loss_parts['residual_energy'].detach().float()
+                vol_measured_energy = vol_measured_energy + loss_parts['measured_energy'].detach().float()
                 vol_lin_res_sum += float(step_diag['linear_system_relative_residual_mean'])
                 if step_diag['gate_mean'] is not None:
                     vol_gate_mean_sum += float(step_diag['gate_mean'])
                     vol_gate_std_sum += float(step_diag['gate_std'])
                     vol_gate_frames += 1
+
+                cascade_stats = step_diag.get('chm_cascade_stats') or {}
+                if cascade_stats:
+                    history_frames += 1
+                    for key in _CHM_STAT_KEYS:
+                        val = step_diag.get(key)
+                        if val is not None:
+                            val_t = val.detach().to(torch.float32)
+                            vol_stat_sums[key] = val_t if vol_stat_sums[key] is None else vol_stat_sums[key] + val_t
+                    for ck, entry in cascade_stats.items():
+                        ck_sums = vol_cascade_sums.setdefault(
+                            ck, {key: None for key in _CASCADE_STAT_KEYS},
+                        )
+                        any_entry = False
+                        for key in _CASCADE_STAT_KEYS:
+                            val = entry.get(key)
+                            if val is not None:
+                                val_t = val.detach().to(torch.float32)
+                                ck_sums[key] = val_t if ck_sums[key] is None else ck_sums[key] + val_t
+                                any_entry = True
+                        if any_entry:
+                            vol_cascade_counts[ck] = vol_cascade_counts.get(ck, 0) + 1
+                thr = step_diag.get('effective_similarity_threshold')
+                if thr is not None:
+                    vol_thr_sum += float(thr)
+                    vol_thr_count += 1
+                vol_chm_stage = step_diag.get('chm_stage', vol_chm_stage)
                 epoch_frames += 1
 
             lr_used = float(optimizer.param_groups[0]['lr'])
             lr_last = lr_used
+            if use_amp and scaler is not None:
+                scaler.unscale_(optimizer)
             grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip))
             if not math.isfinite(grad_norm):
                 raise RuntimeError(f'Non-finite gradient norm at epoch {epoch + 1}, volume {volume_id}')
             clip_ratio = 1.0 if grad_norm <= grad_clip else grad_clip / max(grad_norm, 1e-12)
-            optimizer.step()
+            if use_amp and scaler is not None:
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                optimizer.step()
             scheduler.step()
             global_step += 1
 
             grad_norm_sum += grad_norm
             grad_norm_max = max(grad_norm_max, grad_norm)
             clip_ratio_sum += clip_ratio
-            for k in epoch_loss_sums:
-                epoch_loss_sums[k] += vol_loss_sums[k]
-            epoch_residual_energy += vol_residual_energy
-            epoch_measured_energy += vol_measured_energy
+
+            vol_losses = {
+                k: float((vol_loss_sums[k] / float(t)).item()) for k in _LOSS_KEYS
+            }
+            for k in _LOSS_KEYS:
+                epoch_loss_sums[k] += vol_losses[k]
+            vol_kspace_residual = float(
+                (vol_residual_energy / (vol_measured_energy + 1e-12)).item()
+            )
+            epoch_residual_energy += float(vol_residual_energy.item())
+            epoch_measured_energy += float(vol_measured_energy.item())
             epoch_lin_res_sum += vol_lin_res_sum
             epoch_gate_mean_sum += vol_gate_mean_sum
             epoch_gate_std_sum += vol_gate_std_sum
             epoch_gate_frames += vol_gate_frames
+
+            stat_averages = {
+                key: _avg_tensor_or_none(vol_stat_sums[key], history_frames)
+                for key in _CHM_STAT_KEYS
+            }
+            cascade_averages: dict[str, dict] = {}
+            for ck in sorted(vol_cascade_sums, key=lambda s: int(s)):
+                count_ck = vol_cascade_counts.get(ck, 0)
+                entry = {
+                    key: _avg_tensor_or_none(vol_cascade_sums[ck].get(key), count_ck)
+                    for key in _CASCADE_STAT_KEYS
+                }
+                entry['effective_similarity_threshold'] = (
+                    _avg_float_or_none(vol_thr_sum, vol_thr_count)
+                )
+                cascade_averages[ck] = entry
+            vol_effective_threshold = _avg_float_or_none(vol_thr_sum, vol_thr_count)
             gate_alpha, alpha_mean, alpha_std = _alpha_stats(model)
+            grad_image_val = None if vol_grad_image is None else float(vol_grad_image.detach().item())
+            grad_dc_val = None if vol_grad_dc is None else float(vol_grad_dc.detach().item())
+            if grad_image_val is not None:
+                epoch_grad_image_sum += grad_image_val
+                epoch_grad_dc_sum += grad_dc_val
+                epoch_grad_diag_count += 1
             vol_record = {
                 'type': 'volume',
                 'epoch': epoch + 1,
                 'volume_id': volume_id,
                 'volume_index': vi,
                 'frames': t,
+                'history_frames': history_frames,
                 'global_step': global_step,
                 'lr': lr_used,
-                'l1_loss': vol_loss_sums['l1_loss'] / t,
-                'ssim_loss': vol_loss_sums['ssim_loss'] / t,
-                'dc_loss': vol_loss_sums['dc_loss'] / t,
-                'total_loss': vol_loss_sums['total_loss'] / t,
-                'kspace_residual': vol_residual_energy / (vol_measured_energy + 1e-12),
+                'l1_loss': vol_losses['l1_loss'],
+                'ssim_loss': vol_losses['ssim_loss'],
+                'dc_loss': vol_losses['dc_loss'],
+                'gradient_loss': vol_losses['gradient_loss'],
+                'weighted_l1_loss': vol_losses['weighted_l1_loss'],
+                'weighted_ssim_loss': vol_losses['weighted_ssim_loss'],
+                'weighted_dc_loss': vol_losses['weighted_dc_loss'],
+                'weighted_gradient_loss': vol_losses['weighted_gradient_loss'],
+                'total_loss': vol_losses['total_loss'],
+                'kspace_residual': vol_kspace_residual,
                 'linear_system_relative_residual': vol_lin_res_sum / t,
                 'grad_norm_before_clip': grad_norm,
                 'grad_clip': grad_clip,
@@ -392,24 +563,35 @@ def run_train(cfg: dict) -> int:
                 'alpha_std': alpha_std,
                 'gate_mean': (vol_gate_mean_sum / vol_gate_frames) if vol_gate_frames else None,
                 'gate_std': (vol_gate_std_sum / vol_gate_frames) if vol_gate_frames else None,
+                'effective_similarity_threshold': vol_effective_threshold,
+                'chm_stage': vol_chm_stage,
+                'warmup_progress': warmup_progress,
+                'shared_grad_norm_image': grad_image_val,
+                'shared_grad_norm_dc': grad_dc_val,
+                **stat_averages,
+                'chm_cascade_stats': cascade_averages,
             }
             with open(log_path, 'a', encoding='utf-8') as f:
                 f.write(json.dumps(vol_record, ensure_ascii=False) + '\n')
-            if (vi + 1) % log_every == 0:
-                gate_str = (
-                    f" gate_mean={vol_record['gate_mean']:.4f} gate_std={vol_record['gate_std']:.4f}"
-                    if vol_record['gate_mean'] is not None else ''
-                )
-                print(
-                    f'[train] epoch={epoch + 1}/{epochs} vol={volume_id} frames={t} '
-                    f'step={global_step} lr={lr_used:.3e} '
-                    f'l1={vol_record["l1_loss"]:.5f} ssim={vol_record["ssim_loss"]:.5f} '
-                    f'dc={vol_record["dc_loss"]:.5e} total={vol_record["total_loss"]:.5f} '
-                    f'kspace_res={vol_record["kspace_residual"]:.4e} '
-                    f'lin_res={vol_record["linear_system_relative_residual"]:.3e} '
-                    f'grad_norm={grad_norm:.4f} clip_ratio={clip_ratio:.4f}{gate_str}',
-                    flush=True,
-                )
+            # Accumulate epoch-level CHM statistics weighted by history frames.
+            if history_frames > 0:
+                for key in _CHM_STAT_KEYS:
+                    if stat_averages[key] is not None:
+                        epoch_stat_sums[key] += stat_averages[key] * history_frames
+                epoch_stat_weight += history_frames
+            if vol_effective_threshold is not None:
+                epoch_thr_sum += vol_effective_threshold * max(history_frames, 1)
+                epoch_thr_count += max(history_frames, 1)
+            for ck, entry in cascade_averages.items():
+                count_ck = vol_cascade_counts.get(ck, 0)
+                if count_ck <= 0:
+                    continue
+                sums_ck = epoch_cascade_sums.setdefault(ck, {key: 0.0 for key in _CASCADE_STAT_KEYS})
+                for key in _CASCADE_STAT_KEYS:
+                    val = entry[key]
+                    if val is not None:
+                        sums_ck[key] += val * count_ck
+                epoch_cascade_weights[ck] = epoch_cascade_weights.get(ck, 0) + count_ck
 
         train_metrics = {
             k: v / max(epoch_frames, 1) for k, v in epoch_loss_sums.items()
@@ -432,6 +614,22 @@ def run_train(cfg: dict) -> int:
                 new_best_ssim = True
 
         gate_alpha, alpha_mean, alpha_std = _alpha_stats(model)
+        epoch_stats = {
+            key: (
+                epoch_stat_sums[key] / epoch_stat_weight
+                if epoch_stat_weight > 0 else None
+            ) for key in _CHM_STAT_KEYS
+        }
+        epoch_cascade_stats = {}
+        for ck in sorted(epoch_cascade_sums, key=lambda s: int(s)):
+            weight_ck = epoch_cascade_weights.get(ck, 0)
+            entry = {
+                key: (
+                    epoch_cascade_sums[ck][key] / weight_ck if weight_ck > 0 else None
+                ) for key in _CASCADE_STAT_KEYS
+            }
+            entry['effective_similarity_threshold'] = _avg_float_or_none(epoch_thr_sum, epoch_thr_count)
+            epoch_cascade_stats[ck] = entry
         epoch_record = {
             'type': 'epoch',
             'epoch': epoch + 1,
@@ -441,10 +639,21 @@ def run_train(cfg: dict) -> int:
             'train_l1_loss': train_metrics['l1_loss'],
             'train_ssim_loss': train_metrics['ssim_loss'],
             'train_dc_loss': train_metrics['dc_loss'],
+            'train_gradient_loss': train_metrics['gradient_loss'],
+            'train_weighted_l1_loss': train_metrics['weighted_l1_loss'],
+            'train_weighted_ssim_loss': train_metrics['weighted_ssim_loss'],
+            'train_weighted_dc_loss': train_metrics['weighted_dc_loss'],
+            'train_weighted_gradient_loss': train_metrics['weighted_gradient_loss'],
+            'weighted_l1_loss': train_metrics['weighted_l1_loss'],
+            'weighted_ssim_loss': train_metrics['weighted_ssim_loss'],
+            'weighted_dc_loss': train_metrics['weighted_dc_loss'],
+            'weighted_gradient_loss': train_metrics['weighted_gradient_loss'],
+            'gradient_loss': train_metrics['gradient_loss'],
             'train_total_loss': train_metrics['total_loss'],
             'train_kspace_residual': train_metrics['kspace_residual'],
             'train_linear_system_relative_residual': train_metrics['linear_system_relative_residual'],
             'train_frames': epoch_frames,
+            'train_history_frames': epoch_stat_weight,
             'train_volumes': len(order),
             'train_grad_norm_mean': grad_norm_sum / max(len(order), 1),
             'train_grad_norm_max': grad_norm_max,
@@ -454,6 +663,11 @@ def run_train(cfg: dict) -> int:
             'alpha_std': alpha_std,
             'gate_mean': (epoch_gate_mean_sum / epoch_gate_frames) if epoch_gate_frames else None,
             'gate_std': (epoch_gate_std_sum / epoch_gate_frames) if epoch_gate_frames else None,
+            'effective_similarity_threshold': _avg_float_or_none(epoch_thr_sum, epoch_thr_count),
+            'shared_grad_norm_image': _avg_float_or_none(epoch_grad_image_sum, epoch_grad_diag_count),
+            'shared_grad_norm_dc': _avg_float_or_none(epoch_grad_dc_sum, epoch_grad_diag_count),
+            'chm_cascade_stats': epoch_cascade_stats,
+            **epoch_stats,
             'avg_frame_inference_ms': val_metrics.get('avg_frame_inference_ms'),
             'scheduler': sched_info,
             'epoch_seconds': round(time.perf_counter() - t_epoch, 2),
@@ -461,7 +675,36 @@ def run_train(cfg: dict) -> int:
             'best_ssim': best_ssim,
             **{f'val_{k}': (None if v is None else float(v)) for k, v in val_metrics.items()},
         }
-        print('[epoch]', json.dumps(epoch_record, ensure_ascii=False), flush=True)
+        # Console output: one concise line per epoch with only essential metrics.
+        # Complete detailed records remain in metrics.jsonl.
+        val_labels = (
+            ('psnr', 'val_psnr'), ('ssim', 'val_ssim'), ('nrmse', 'val_nrmse'),
+            ('hfen', 'val_hfen'), ('gradient_mae', 'val_grad_mae'),
+            ('kspace_residual', 'val_kspace_res'),
+        )
+        val_parts = [
+            f'{label}={float(val_metrics[key]):.5g}'
+            for key, label in val_labels
+            if key in val_metrics and val_metrics[key] is not None
+        ]
+        epoch_log = (
+            f'[epoch {epoch + 1}/{epochs}] step={global_step} lr={lr_last:.3e} '
+            f'train_l1={train_metrics["l1_loss"]:.5f} '
+            f'train_ssim={train_metrics["ssim_loss"]:.5f} '
+            f'train_dc={train_metrics["dc_loss"]:.5e} '
+            f'train_grad={train_metrics["gradient_loss"]:.5f} '
+            f'train_total={train_metrics["total_loss"]:.5f}'
+        )
+        if val_parts:
+            epoch_log += ' ' + ' '.join(val_parts)
+        if epoch_stats['zero_match_ratio'] is not None:
+            epoch_log += f" zero_match={epoch_stats['zero_match_ratio']:.4f}"
+        if epoch_record['effective_similarity_threshold'] is not None:
+            epoch_log += f" thr={epoch_record['effective_similarity_threshold']:.4f}"
+        epoch_log += f' best_psnr={best_psnr:.5g} best_ssim={best_ssim:.5g}' if (
+            best_psnr is not None and best_ssim is not None
+        ) else ''
+        print(epoch_log, flush=True)
         with open(log_path, 'a', encoding='utf-8') as f:
             f.write(json.dumps(epoch_record, ensure_ascii=False) + '\n')
 

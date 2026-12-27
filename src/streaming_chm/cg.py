@@ -111,9 +111,6 @@ def complex_cg(
     active = ~(rsold_ctrl <= tol)  # samples with non-zero residual
 
     for _ in range(steps):
-        if not bool(active.any()):
-            break
-
         if not torch.isfinite(p[active]).all():
             raise RuntimeError('CG encountered non-finite search directions')
         ap = operator(p)

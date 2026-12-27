@@ -15,10 +15,11 @@ import yaml
 
 from .data import discover_h5_files, load_split_manifest, split_volume_files
 from .model import StreamingCHM
+from .unet import canonical_activation, canonical_normalization
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG = REPO_ROOT / 'configs' / 'streaming_chm.yaml'
-CHECKPOINT_FORMAT = 'streaming_chm_v2'
+CHECKPOINT_FORMAT = 'streaming_chm_v3'
 
 DATA_DEFAULTS = {
     'root': '../data',
@@ -45,12 +46,31 @@ MODEL_DEFAULTS = {
     'cg_iterations': 5,
     'history_length': 2,
     'use_chm': True,
-    'input_channels': 1,
-    'output_channels': 1,
+    'image_representation': 'complex_ri',
+    'encoder_channels': [16, 32, 64],
+    'num_pool_layers': 2,
+    'input_channels': 2,
+    'output_channels': 2,
+    'normalization': 'groupnorm',
+    'activation': 'silu',
+    'chm_cascade_indices': None,
     'patch_size': 3,
     'search_window': 5,
     'topk': 3,
+    'similarity_type': 'cosine',
+    'selection_mode': 'adaptive_threshold',
+    'similarity_threshold': 0.60,
+    'relative_margin': 0.10,
+    'max_candidates': 4,
+    'temperature': 0.10,
+    'confidence_temperature': 0.10,
+    'use_match_confidence': True,
     'gate_alpha_init': 0.01,
+    'threshold_warmup_enabled': True,
+    'threshold_warmup_start_ratio': 0.05,
+    'threshold_warmup_end_ratio': 0.20,
+    'threshold_warmup_start_threshold': 0.0,
+    'patch_chunk_size': 512,
     'fft_norm': 'ortho',
     'sampling_type': 'gro',
     'use_local_align': True,
@@ -69,11 +89,14 @@ TRAINER_DEFAULTS = {
     'grad_clip': 1.0,
     'l1_weight': 0.8,
     'ssim_weight': 0.2,
-    'lambda_dc': 0.1,
+    'lambda_dc': 1.0,
+    'lambda_grad': 0.0,
     'seed': 42,
     'device': 'cuda',
     'output_dir': 'runs/streaming_chm',
     'log_every': 1,
+    'amp': False,
+    'grad_diag_interval': 0,
     'resume': None,
 }
 
@@ -182,18 +205,122 @@ def _prepare_model(model_cfg) -> dict:
     m['cg_iterations'] = _require_int('model.cg_iterations', m['cg_iterations'], minimum=0, maximum=5)
     m['history_length'] = _require_int('model.history_length', m['history_length'], minimum=0)
     m['use_chm'] = _require_bool('model.use_chm', m['use_chm'])
-    if m['input_channels'] != 1 or isinstance(m['input_channels'], bool):
-        raise ValueError(f"model.input_channels must be 1 (single-channel magnitude), got {m['input_channels']!r}")
-    if m['output_channels'] != 1 or isinstance(m['output_channels'], bool):
-        raise ValueError(f"model.output_channels must be 1 (single-channel magnitude), got {m['output_channels']!r}")
-    if not isinstance(m['input_channels'], int) or not isinstance(m['output_channels'], int):
-        raise ValueError('model.input_channels/output_channels must be integers (1)')
+    if m['image_representation'] not in ('magnitude', 'complex_ri'):
+        raise ValueError(
+            "model.image_representation must be 'magnitude' or 'complex_ri', "
+            f"got {m['image_representation']!r}"
+        )
+    if not isinstance(m['input_channels'], int) or isinstance(m['input_channels'], bool):
+        raise ValueError('model.input_channels must be an integer')
+    if not isinstance(m['output_channels'], int) or isinstance(m['output_channels'], bool):
+        raise ValueError('model.output_channels must be an integer')
+    if m['image_representation'] == 'complex_ri':
+        if m['input_channels'] != 2 or m['output_channels'] != 2:
+            raise ValueError(
+                'model.image_representation=complex_ri requires model.input_channels=2 and '
+                f"model.output_channels=2, got {m['input_channels']}/{m['output_channels']}"
+            )
+    else:
+        if m['input_channels'] != 1 or m['output_channels'] != 1:
+            raise ValueError(
+                'model.image_representation=magnitude requires model.input_channels=1 and '
+                f"model.output_channels=1, got {m['input_channels']}/{m['output_channels']}"
+            )
+    channels = m['encoder_channels']
+    if not isinstance(channels, (list, tuple)) or len(channels) == 0:
+        raise ValueError(f"model.encoder_channels must be a non-empty list of positive ints, got {channels!r}")
+    out_channels = []
+    for value in channels:
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f'model.encoder_channels entries must be positive integers, got {channels!r}')
+        out_channels.append(int(value))
+    m['encoder_channels'] = out_channels
+    m['num_pool_layers'] = _require_int('model.num_pool_layers', m['num_pool_layers'], minimum=1)
+    if len(out_channels) != m['num_pool_layers'] + 1:
+        raise ValueError(
+            f"len(model.encoder_channels) must equal model.num_pool_layers + 1 = "
+            f"{m['num_pool_layers'] + 1}, got {len(out_channels)}"
+        )
+    m['normalization'] = canonical_normalization(m['normalization'])
+    m['activation'] = canonical_activation(m['activation'])
+    indices = m['chm_cascade_indices']
+    if indices is not None:
+        if not isinstance(indices, (list, tuple)):
+            raise ValueError('model.chm_cascade_indices must be null or a list of cascade indices')
+        seen = set()
+        normalized_indices = []
+        for idx in indices:
+            if isinstance(idx, bool) or not isinstance(idx, int):
+                raise ValueError(f'model.chm_cascade_indices entries must be integers, got {indices!r}')
+            if idx < 0 or idx >= m['num_cascades']:
+                raise ValueError(
+                    f"model.chm_cascade_indices entry {idx} out of range [0, {m['num_cascades'] - 1}]"
+                )
+            if idx in seen:
+                raise ValueError(f'Duplicate cascade index {idx} in model.chm_cascade_indices')
+            seen.add(idx)
+            normalized_indices.append(idx)
+        m['chm_cascade_indices'] = sorted(normalized_indices)
     m['patch_size'] = _require_int('model.patch_size', m['patch_size'], minimum=1)
     m['search_window'] = _require_int('model.search_window', m['search_window'], minimum=1)
     if m['search_window'] % 2 == 0:
         raise ValueError(f"model.search_window must be odd, got {m['search_window']}")
+    if isinstance(m['topk'], bool) or not isinstance(m['topk'], int):
+        raise ValueError('model.topk must be an integer')
     m['topk'] = _require_int('model.topk', m['topk'], minimum=1, maximum=m['search_window'] ** 2)
+    if isinstance(m['max_candidates'], bool) or not isinstance(m['max_candidates'], int):
+        raise ValueError('model.max_candidates must be an integer')
+    m['max_candidates'] = _require_int(
+        'model.max_candidates', m['max_candidates'], minimum=1, maximum=m['search_window'] ** 2
+    )
+    if m['similarity_type'] not in ('scaled_dot_product', 'cosine'):
+        raise ValueError(
+            "model.similarity_type must be 'scaled_dot_product' or 'cosine', "
+            f"got {m['similarity_type']!r}"
+        )
+    if m['selection_mode'] not in ('fixed_topk', 'adaptive_threshold'):
+        raise ValueError(
+            "model.selection_mode must be 'fixed_topk' or 'adaptive_threshold', "
+            f"got {m['selection_mode']!r}"
+        )
+    m['similarity_threshold'] = _require_number('model.similarity_threshold', m['similarity_threshold'])
+    if m['similarity_type'] == 'cosine' and not (-1.0 <= m['similarity_threshold'] <= 1.0):
+        raise ValueError(
+            f"model.similarity_threshold must be in [-1, 1] for cosine, got {m['similarity_threshold']}"
+        )
+    _require_number('model.relative_margin', m['relative_margin'], minimum=0.0)
+    m['temperature'] = _require_number('model.temperature', m['temperature'], minimum=0.0, strict=True)
+    m['confidence_temperature'] = _require_number(
+        'model.confidence_temperature', m['confidence_temperature'], minimum=0.0, strict=True
+    )
+    m['use_match_confidence'] = _require_bool(
+        'model.use_match_confidence', m['use_match_confidence']
+    )
     _require_number('model.gate_alpha_init', m['gate_alpha_init'], minimum=0.0)
+    m['threshold_warmup_enabled'] = _require_bool(
+        'model.threshold_warmup_enabled', m['threshold_warmup_enabled']
+    )
+    start_ratio = _require_number(
+        'model.threshold_warmup_start_ratio', m['threshold_warmup_start_ratio'], minimum=0.0
+    )
+    end_ratio = _require_number(
+        'model.threshold_warmup_end_ratio', m['threshold_warmup_end_ratio'], minimum=0.0
+    )
+    if not (0.0 <= start_ratio < 1.0) or not (0.0 < end_ratio <= 1.0) or start_ratio >= end_ratio:
+        raise ValueError(
+            'model threshold warmup ratios must satisfy 0 <= start_ratio < end_ratio <= 1, '
+            f'got {start_ratio}, {end_ratio}'
+        )
+    start_thr = _require_number(
+        'model.threshold_warmup_start_threshold', m['threshold_warmup_start_threshold']
+    )
+    if m['similarity_type'] == 'cosine' and not (-1.0 <= start_thr <= 1.0):
+        raise ValueError(
+            'model.threshold_warmup_start_threshold must be in [-1, 1] for cosine, '
+            f'got {start_thr}'
+        )
+    if m['patch_chunk_size'] is not None:
+        m['patch_chunk_size'] = _require_int('model.patch_chunk_size', m['patch_chunk_size'], minimum=1)
     if m['fft_norm'] != 'ortho':
         raise ValueError(f"model.fft_norm must be 'ortho', got {m['fft_norm']!r}")
     if m['sampling_type'] != 'gro':
@@ -226,16 +353,20 @@ def _prepare_trainer(trainer_cfg) -> dict:
     _require_number('trainer.l1_weight', t['l1_weight'], minimum=0.0)
     _require_number('trainer.ssim_weight', t['ssim_weight'], minimum=0.0)
     _require_number('trainer.lambda_dc', t['lambda_dc'], minimum=0.0)
+    _require_number('trainer.lambda_grad', t['lambda_grad'], minimum=0.0)
     _require_int('trainer.seed', t['seed'])
     if not isinstance(t['device'], str) or not t['device'].strip():
         raise ValueError(f"trainer.device must be a non-empty string, got {t['device']!r}")
     if not isinstance(t['output_dir'], str) or not t['output_dir'].strip():
         raise ValueError(f"trainer.output_dir must be a non-empty string, got {t['output_dir']!r}")
     t['log_every'] = _require_int('trainer.log_every', t['log_every'], minimum=1)
+    t['amp'] = _require_bool('trainer.amp', t['amp'])
+    t['grad_diag_interval'] = _require_int(
+        'trainer.grad_diag_interval', t['grad_diag_interval'], minimum=0
+    )
     if t['resume'] is not None and not isinstance(t['resume'], str):
         raise ValueError('trainer.resume must be a path string or null')
     return t
-
 
 def validate_config(cfg: dict) -> dict:
     """Strictly validate a full config and return a normalized copy with defaults."""
@@ -353,8 +484,9 @@ def load_checkpoint(path: str | Path, require_resume: bool = False) -> dict:
         found = obj.get('format') if isinstance(obj, dict) else None
         raise ValueError(
             f'Incompatible checkpoint {ckpt_path}: expected format {CHECKPOINT_FORMAT!r}, got {found!r}. '
-            'Legacy V1/old-architecture checkpoints (old U-Net, learnable lambda/rho, old global FHR, etc.) '
-            'are not supported; retrain with the current design.'
+            'Legacy V1/V2/old-architecture checkpoints (old single-channel U-Net, learnable lambda/rho, '
+            'old global FHR, old exp02/exp03 runs) are not supported; retrain or evaluate with a new '
+            'streaming_chm_v3 checkpoint.'
         )
     required = ['model', 'config', 'epoch', 'global_step']
     if require_resume:

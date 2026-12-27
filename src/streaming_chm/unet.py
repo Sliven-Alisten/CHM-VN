@@ -1,14 +1,23 @@
-"""Historyless single-channel magnitude U-Net and independent per-cascade decoders.
+"""Configurable residual U-Net encoder/decoder for CHM-VN.
 
-Fixed channel topology from the design specification:
-    1 -> 16 (stem) -> 24 (down1) -> 32 (down2) -> 48 (down3)
-      -> two 48-channel bottleneck residual blocks
-      -> 32 (up1) -> 24 (up2) -> 16 (up3) -> 1 (linear 1x1 head)
+The network is built dynamically from ``encoder_channels`` and
+``num_pool_layers`` so both the new CineVN-style topology
+(``[16, 32, 64]``, 2 pooling layers) and the legacy reproducible topology
+(``[16, 24, 32, 48]``, 3 pooling layers) are produced by the same code path.
 
-The encoder consumes only the current normalized magnitude [B,1,H,W] and is
-shared by all cascades.  Decoders are independent per cascade and preserve
-the phase through the caller's residual/phase formulation.  The 1x1 output
-head is linear; non-negativity is applied after the residual addition.
+Topology for ``encoder_channels=[16, 32, 64], num_pool_layers=2``::
+
+    Input      [B, 2, H, W]            (complex_ri) / [B, 1, H, W] (magnitude)
+    Encoder0   [B, 16, H, W]           stem residual conv block
+    Down1      [B, 32, ceil/floor(H/2), ...]  AvgPool2d(2) + residual block
+    Down2      [B, 64, H/4, W/4]       AvgPool2d(2) + residual block
+    Bottleneck [B, 64, H/4, W/4]       two residual conv blocks (+ CHM)
+    Decoder1   [B, 32, H/2, W/2]       nearest upsample + residual/conv + skip fuse
+    Decoder0   [B, 16, H, W]           nearest upsample + residual/conv + skip fuse
+    Output     [B, 2, H, W]            linear 1x1 conv
+
+Odd spatial sizes are handled by interpolating each decoder stage to the
+actual encoder skip size, so the final output always matches the input H/W.
 """
 
 from __future__ import annotations
@@ -18,137 +27,232 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+# Legacy reference constants kept for reporting / backward imports.
 ENCODER_CHANNELS = (16, 24, 32, 48)
 BOTTLENECK_CHANNELS = 48
 DECODER_CHANNELS = (32, 24, 16)
+DEFAULT_ENCODER_CHANNELS = (16, 32, 64)
 
 
-def _norm(channels: int) -> nn.GroupNorm:
+def canonical_normalization(name: str) -> str:
+    if not isinstance(name, str):
+        raise ValueError(f'normalization must be a string, got {name!r}')
+    key = name.strip().lower().replace('_', '').replace('-', '')
+    if key in ('groupnorm', 'gn'):
+        return 'groupnorm'
+    if key in ('instancenorm', 'in'):
+        return 'instancenorm'
+    raise ValueError(f"Unsupported normalization {name!r}; expected 'GroupNorm' or 'InstanceNorm'")
+
+
+def canonical_activation(name: str) -> str:
+    if not isinstance(name, str):
+        raise ValueError(f'activation must be a string, got {name!r}')
+    key = name.strip().lower().replace('_', '').replace('-', '')
+    if key in ('silu', 'swish'):
+        return 'silu'
+    if key in ('leakyrelu', 'lrelu'):
+        return 'leakyrelu'
+    raise ValueError(f"Unsupported activation {name!r}; expected 'SiLU' or 'LeakyReLU'")
+
+
+def _make_norm(channels: int, normalization: str = 'groupnorm') -> nn.Module:
+    norm = canonical_normalization(normalization)
+    if norm == 'instancenorm':
+        return nn.InstanceNorm2d(channels, affine=True)
     for groups in (8, 4, 2, 1):
         if channels % groups == 0 and channels // groups >= 2:
             return nn.GroupNorm(groups, channels)
     return nn.GroupNorm(1, channels)
 
 
-def _conv_block(in_ch: int, out_ch: int) -> nn.Sequential:
-    return nn.Sequential(
-        nn.Conv2d(in_ch, out_ch, kernel_size=3, padding=1, bias=False),
-        _norm(out_ch),
-        nn.SiLU(inplace=True),
-    )
+def _make_activation(activation: str = 'silu') -> nn.Module:
+    act = canonical_activation(activation)
+    if act == 'leakyrelu':
+        return nn.LeakyReLU(negative_slope=0.01, inplace=True)
+    return nn.SiLU(inplace=True)
 
 
-class DoubleConvResBlock(nn.Module):
-    """Two 3x3 conv residual block (GroupNorm + SiLU) at the bottleneck."""
+class ResidualConvBlock(nn.Module):
+    """Two 3x3 convolutions with normalization, activation and residual skip."""
 
-    def __init__(self, channels: int):
+    def __init__(
+            self,
+            in_channels: int,
+            out_channels: int,
+            normalization: str = 'groupnorm',
+            activation: str = 'silu',
+    ):
         super().__init__()
-        self.conv1 = nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False)
-        self.norm1 = _norm(channels)
-        self.conv2 = nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False)
-        self.norm2 = _norm(channels)
-        self.act = nn.SiLU(inplace=True)
+        self.normalization = canonical_normalization(normalization)
+        self.activation_name = canonical_activation(activation)
+        self.conv1 = nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1, bias=False)
+        self.norm1 = _make_norm(out_channels, self.normalization)
+        self.act1 = _make_activation(self.activation_name)
+        self.conv2 = nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1, bias=False)
+        self.norm2 = _make_norm(out_channels, self.normalization)
+        self.skip = (
+            nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=False)
+            if in_channels != out_channels else nn.Identity()
+        )
+        self.act2 = _make_activation(self.activation_name)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out = self.conv2(self.act(self.norm1(self.conv1(x))))
-        out = self.act(self.norm2(out) + x)
-        return out
+        h = self.act1(self.norm1(self.conv1(x)))
+        h = self.norm2(self.conv2(h))
+        return self.act2(h + self.skip(x))
 
 
-class SingleChannelEncoder(nn.Module):
-    """Historyless encoder: magnitude [B,1,H,W] -> bottleneck [B,48,H/8,W/8].
+class DoubleConvResBlock(ResidualConvBlock):
+    """Backward-compatible same-channel double-conv residual block."""
 
-    Skip features are the full-resolution stem feature (16 ch), the half
-    resolution down1 feature (24 ch) and the quarter resolution down2 feature
-    (32 ch).  No temporal stacking or history access happens here.
-    """
+    def __init__(self, channels: int, normalization: str = 'groupnorm', activation: str = 'silu'):
+        super().__init__(channels, channels, normalization=normalization, activation=activation)
 
-    def __init__(self):
-        super().__init__()
-        self.stem = _conv_block(1, 16)
-        self.down1 = nn.Sequential(
-            nn.Conv2d(16, 24, kernel_size=3, stride=2, padding=1, bias=False),
-            _norm(24),
-            nn.SiLU(inplace=True),
+
+def validate_unet_config(
+        encoder_channels,
+        num_pool_layers: int,
+        input_channels: int,
+        output_channels: int,
+) -> tuple[tuple[int, ...], int]:
+    if isinstance(num_pool_layers, bool) or not isinstance(num_pool_layers, int) or num_pool_layers < 1:
+        raise ValueError(f'num_pool_layers must be an integer >= 1, got {num_pool_layers!r}')
+    if not isinstance(encoder_channels, (list, tuple)) or len(encoder_channels) == 0:
+        raise ValueError(f'encoder_channels must be a non-empty list/tuple, got {encoder_channels!r}')
+    channels = []
+    for value in encoder_channels:
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f'encoder_channels entries must be positive integers, got {encoder_channels!r}')
+        channels.append(int(value))
+    if len(channels) != num_pool_layers + 1:
+        raise ValueError(
+            f'len(encoder_channels) must equal num_pool_layers + 1 = {num_pool_layers + 1}, '
+            f'got {len(channels)} ({channels})'
         )
-        self.down2 = nn.Sequential(
-            nn.Conv2d(24, 32, kernel_size=3, stride=2, padding=1, bias=False),
-            _norm(32),
-            nn.SiLU(inplace=True),
-        )
-        self.down3 = nn.Sequential(
-            nn.Conv2d(32, 48, kernel_size=3, stride=2, padding=1, bias=False),
-            _norm(48),
-            nn.SiLU(inplace=True),
-        )
-        self.backbone = nn.Sequential(
-            DoubleConvResBlock(48),
-            DoubleConvResBlock(48),
-        )
-
-    def forward(
-            self, mag: torch.Tensor,
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-        if mag.ndim != 4 or mag.shape[1] != 1:
-            raise ValueError(f'Encoder expects single-channel magnitude [B,1,H,W], got {tuple(mag.shape)}')
-        skip_full = self.stem(mag)            # [B, 16, H, W]
-        skip_half = self.down1(skip_full)     # [B, 24, ceil(H/2), ceil(W/2)]
-        skip_quarter = self.down2(skip_half)  # [B, 32, ceil(H/4), ceil(W/4)]
-        deep = self.down3(skip_quarter)       # [B, 48, ceil(H/8), ceil(W/8)]
-        bottleneck = self.backbone(deep)      # [B, 48, ceil(H/8), ceil(W/8)]
-        return bottleneck, (skip_full, skip_half, skip_quarter)
-
-    def encode_bottleneck(self, mag: torch.Tensor) -> torch.Tensor:
-        """Bottleneck-only encoder path (used for detached FIFO history)."""
-        if mag.ndim != 4 or mag.shape[1] != 1:
-            raise ValueError(f'Encoder expects single-channel magnitude [B,1,H,W], got {tuple(mag.shape)}')
-        x = self.stem(mag)
-        x = self.down1(x)
-        x = self.down2(x)
-        x = self.down3(x)
-        return self.backbone(x)
+    if input_channels <= 0 or output_channels <= 0:
+        raise ValueError('input_channels and output_channels must be positive')
+    return tuple(channels), int(num_pool_layers)
 
 
-class SingleChannelDecoder(nn.Module):
-    """Amplitude decoder for one cascade: fused bottleneck + skips -> delta magnitude.
+class UNetEncoder(nn.Module):
+    """Shared current-frame encoder producing bottleneck + multi-scale skips."""
 
-    Up1: upsample to quarter resolution, conv 48->32, fuse down2 skip (32) -> 32
-    Up2: upsample to half resolution, conv 32->24, fuse down1 skip (24) -> 24
-    Up3: upsample to full resolution, conv 24->16, fuse stem skip (16) -> 16
-    Head: linear 1x1 conv 16->1 (no non-negative activation)
-    """
-
-    def __init__(self):
-        super().__init__()
-        self.up1_conv = _conv_block(48, 32)
-        self.fuse1 = _conv_block(32 + 32, 32)
-        self.up2_conv = _conv_block(32, 24)
-        self.fuse2 = _conv_block(24 + 24, 24)
-        self.up3_conv = _conv_block(24, 16)
-        self.fuse3 = _conv_block(16 + 16, 16)
-        self.head = nn.Conv2d(16, 1, kernel_size=1)
-
-    def forward(
+    def __init__(
             self,
-            bottleneck: torch.Tensor,
-            skips: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-    ) -> torch.Tensor:
-        full_skip, half_skip, quarter_skip = skips
-        up = F.interpolate(
-            bottleneck, size=quarter_skip.shape[-2:], mode='bilinear', align_corners=False,
-        )
-        up = self.up1_conv(up)
-        fused = self.fuse1(torch.cat([up, quarter_skip], dim=1))
+            input_channels: int = 2,
+            encoder_channels=(16, 32, 64),
+            num_pool_layers: int = 2,
+            normalization: str = 'groupnorm',
+            activation: str = 'silu',
+    ):
+        super().__init__()
+        channels, pools = validate_unet_config(encoder_channels, num_pool_layers, input_channels, 1)
+        self.input_channels = int(input_channels)
+        self.encoder_channels = channels
+        self.num_pool_layers = pools
+        self.normalization = canonical_normalization(normalization)
+        self.activation = canonical_activation(activation)
 
-        up = F.interpolate(
-            fused, size=half_skip.shape[-2:], mode='bilinear', align_corners=False,
+        self.stem = ResidualConvBlock(
+            self.input_channels, channels[0],
+            normalization=self.normalization, activation=self.activation,
         )
-        up = self.up2_conv(up)
-        fused = self.fuse2(torch.cat([up, half_skip], dim=1))
+        self.pools = nn.ModuleList([nn.AvgPool2d(kernel_size=2, stride=2) for _ in range(pools)])
+        self.down_blocks = nn.ModuleList([
+            ResidualConvBlock(
+                channels[level], channels[level + 1],
+                normalization=self.normalization, activation=self.activation,
+            )
+            for level in range(pools)
+        ])
+        self.bottleneck_blocks = nn.Sequential(
+            ResidualConvBlock(
+                channels[-1], channels[-1],
+                normalization=self.normalization, activation=self.activation,
+            ),
+            ResidualConvBlock(
+                channels[-1], channels[-1],
+                normalization=self.normalization, activation=self.activation,
+            ),
+        )
 
-        up = F.interpolate(
-            fused, size=full_skip.shape[-2:], mode='bilinear', align_corners=False,
-        )
-        up = self.up3_conv(up)
-        fused = self.fuse3(torch.cat([up, full_skip], dim=1))
-        return self.head(fused)
+    def _validate_input(self, x: torch.Tensor) -> None:
+        if x.ndim != 4 or x.shape[1] != self.input_channels:
+            raise ValueError(
+                f'Encoder expects [B,{self.input_channels},H,W], got {tuple(x.shape)}'
+            )
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
+        self._validate_input(x)
+        stages: list[torch.Tensor] = [self.stem(x)]
+        for pool, block in zip(self.pools, self.down_blocks):
+            stages.append(block(pool(stages[-1])))
+        bottleneck = self.bottleneck_blocks(stages[-1])
+        skips = tuple(stages[:-1])  # shallow -> deep, excludes bottleneck input
+        return bottleneck, skips
+
+    def encode_bottleneck(self, x: torch.Tensor) -> torch.Tensor:
+        """Bottleneck-only path used for detached FIFO history features."""
+        self._validate_input(x)
+        h = self.stem(x)
+        for pool, block in zip(self.pools, self.down_blocks):
+            h = block(pool(h))
+        return self.bottleneck_blocks(h)
+
+
+class UNetDecoder(nn.Module):
+    """Per-cascade decoder: fused bottleneck + current-frame skips -> residual."""
+
+    def __init__(
+            self,
+            encoder_channels=(16, 32, 64),
+            num_pool_layers: int = 2,
+            output_channels: int = 2,
+            normalization: str = 'groupnorm',
+            activation: str = 'silu',
+    ):
+        super().__init__()
+        channels, pools = validate_unet_config(encoder_channels, num_pool_layers, 1, output_channels)
+        self.encoder_channels = channels
+        self.num_pool_layers = pools
+        self.output_channels = int(output_channels)
+        self.normalization = canonical_normalization(normalization)
+        self.activation = canonical_activation(activation)
+
+        self.up_blocks = nn.ModuleList()
+        self.fuse_blocks = nn.ModuleList()
+        for level in range(pools - 1, -1, -1):
+            in_ch = channels[level + 1]
+            out_ch = channels[level]
+            self.up_blocks.append(ResidualConvBlock(
+                in_ch, out_ch, normalization=self.normalization, activation=self.activation,
+            ))
+            self.fuse_blocks.append(ResidualConvBlock(
+                out_ch * 2, out_ch, normalization=self.normalization, activation=self.activation,
+            ))
+        self.head = nn.Conv2d(channels[0], self.output_channels, kernel_size=1, bias=True)
+
+    def forward(self, bottleneck: torch.Tensor, skips) -> torch.Tensor:
+        if len(skips) != self.num_pool_layers:
+            raise ValueError(
+                f'Expected {self.num_pool_layers} skip tensors, got {len(skips)}'
+            )
+        up = bottleneck
+        idx = 0
+        for level in range(self.num_pool_layers - 1, -1, -1):
+            skip = skips[level]
+            up = F.interpolate(up, size=skip.shape[-2:], mode='nearest')
+            up = self.up_blocks[idx](up)
+            up = self.fuse_blocks[idx](torch.cat([up, skip], dim=1))
+            idx += 1
+        return self.head(up)
+
+    @property
+    def decoder_channels(self) -> tuple[int, ...]:
+        return tuple(self.encoder_channels[level] for level in range(self.num_pool_layers - 1, -1, -1))
+
+
+# Compatibility aliases used by older imports; prefer UNetEncoder/UNetDecoder.
+SingleChannelEncoder = UNetEncoder
+SingleChannelDecoder = UNetDecoder
