@@ -75,7 +75,7 @@ trainer:
   seed: 42
   device: cuda
   output_dir: runs/streaming_chm
-  log_every: 1
+  debug_logging: false
   amp: false
   compile: true
   grad_diag_interval: 0

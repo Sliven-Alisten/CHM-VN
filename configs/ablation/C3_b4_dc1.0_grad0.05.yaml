@@ -71,7 +71,7 @@ trainer:
   seed: 42
   device: cuda
   output_dir: runs/ablation/C3_b4_dc1.0_grad0.05
-  log_every: 1
+  debug_logging: false
   amp: false
   compile: true
   grad_diag_interval: 0

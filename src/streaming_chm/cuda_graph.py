@@ -55,6 +55,7 @@ class FrameGraphModule(nn.Module):
             lambda_dc: float,
             lambda_grad: float,
             device: torch.device,
+            collect_diagnostics: bool = True,
     ):
         super().__init__()
         self.model = model
@@ -67,6 +68,7 @@ class FrameGraphModule(nn.Module):
         self.lambda_dc = float(lambda_dc)
         self.lambda_grad = float(lambda_grad)
         self.device = device
+        self.collect_diagnostics = bool(collect_diagnostics)
         self.history_enabled = bool(model.history_enabled)
         self.cap = int(model.history_length) if self.history_enabled else 0
         pools = int(model.num_pool_layers)
@@ -177,8 +179,11 @@ class FrameGraphModule(nn.Module):
             if slots is not None and k in model._chm_map:
                 chm = model._chm_map[k]
                 with _no_autocast(y_t.device):
-                    feat, chm_stats = chm(bottleneck, slots[0], slots[1], return_stats=True, **chm_kwargs)
-                chm_stats_by_cascade[k] = chm_stats
+                    if self.collect_diagnostics:
+                        feat, chm_stats = chm(bottleneck, slots[0], slots[1], return_stats=True, **chm_kwargs)
+                        chm_stats_by_cascade[k] = chm_stats
+                    else:
+                        feat = chm(bottleneck, slots[0], slots[1], **chm_kwargs)
             delta = model.decoders[k](feat, skips)
             with _no_autocast(y_t.device):
                 if model.image_representation == 'complex_ri':
@@ -208,10 +213,12 @@ class FrameGraphModule(nn.Module):
         else:
             final_feat = torch.zeros((1, 1, 1, 1), dtype=torch.float32, device=y_t.device)
 
-        lin_res = relative_residual(normal_op, x, ahy + CG_LAMBDA * last_z, check=False)
-        lin_res_mean = lin_res.float().mean()
-        zero = torch.zeros((), dtype=torch.float32, device=y_t.device)
-        if self.num_active > 0:
+        if self.collect_diagnostics:
+            lin_res = relative_residual(normal_op, x, ahy + CG_LAMBDA * last_z, check=False)
+            lin_res_mean = lin_res.float().mean()
+        else:
+            lin_res_mean = torch.zeros((), dtype=torch.float32, device=y_t.device)
+        if self.collect_diagnostics and self.num_active > 0:
             agg_vals = []
             for key in _CHM_STAT_KEYS:
                 vals = [chm_stats_by_cascade[k][key].detach().to(torch.float32) for k, _ in self.active_chms]
@@ -235,8 +242,8 @@ class FrameGraphModule(nn.Module):
             cascade_mat = torch.stack(rows, dim=0)
         else:
             top_stats = torch.zeros(len(_CHM_STAT_KEYS), dtype=torch.float32, device=y_t.device)
-            gate_mean_f = zero
-            gate_std_f = zero
+            gate_mean_f = torch.zeros((), dtype=torch.float32, device=y_t.device)
+            gate_std_f = torch.zeros((), dtype=torch.float32, device=y_t.device)
             cascade_mat = torch.zeros((0, len(_CASCADE_STAT_KEYS)), dtype=torch.float32, device=y_t.device)
 
         loss_parts = streaming_chm_loss(
@@ -277,6 +284,7 @@ class CudaGraphFrameRunner:
         self.ssim_weight = float(trainer['ssim_weight'])
         self.lambda_dc = float(trainer['lambda_dc'])
         self.lambda_grad = float(trainer.get('lambda_grad', 0.0))
+        self.collect_diagnostics = bool(trainer.get('debug_logging', False))
         self.wrappers: dict[tuple[int, int, int], nn.Module] = {}
         self.stage_key: tuple[str, str] | None = None
         self.failed = False
@@ -325,6 +333,7 @@ class CudaGraphFrameRunner:
                     key[0], key[1],
                     self.l1_weight, self.ssim_weight, self.lambda_dc, self.lambda_grad,
                     self.device,
+                    collect_diagnostics=self.collect_diagnostics,
                 )
                 args = self._sample_args(shape)
             except Exception as exc:  # pragma: no cover - defensive
@@ -351,11 +360,6 @@ class CudaGraphFrameRunner:
             return False
         self.wrappers = {shape: g for shape, g in zip(captured_shapes, graphed)}
         self.stage_key = key
-        print(
-            f'[cuda-graph] captured {len(graphed)} frame graph(s) for shapes={captured_shapes} '
-            f'stage={schedule.get("stage")} selection={key[0]}/{key[1]}',
-            flush=True,
-        )
         return True
 
     def get(self, shape: tuple[int, int, int]):
@@ -605,6 +609,4 @@ class CudaGraphInferRunner:
             self.failed_keys.add(key)
             return None
         self.graphs[key] = graph
-        print(f'[cuda-graph] captured inference graph for shape={shape} '
-              f'selection={key[1]}/{key[2]} bypass={key[3]} lag={key[4]}', flush=True)
         return graph

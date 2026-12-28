@@ -291,8 +291,6 @@ def run_evaluate(
                 'steady_frame_ms': float(sum(times_ms[1:]) / len(times_ms[1:])) if len(times_ms) > 1 else None,
                 'inference_ms': float(sum(times_ms)),
             })
-            print(f'[eval] {volume_id} frames={t} ' + ' '.join(
-                f'{k}={v:.5g}' for k, v in vol_metrics.items()), flush=True)
 
             for k, v in vol_metrics.items():
                 metric_sums[k] = metric_sums.get(k, 0.0) + v * t
@@ -312,6 +310,7 @@ def run_evaluate(
         peak_mb = round(torch.cuda.max_memory_allocated(device) / (1024 ** 2), 2)
     throughput = (timing['frames'] / (timing['total_inference_ms'] / 1000.0)) if timing['total_inference_ms'] > 0 else None
     gates = [float(chm.alpha.detach().cpu()) for chm in model.chms] if model.chms is not None else []
+    num_parameters = int(sum(p.numel() for p in model.parameters()))
     resources = {
         'avg_frame_inference_ms': timing['avg_frame_inference_ms'],
         'first_frame_ms': timing['first_frame_ms'],
@@ -347,7 +346,7 @@ def run_evaluate(
                   'never uses future frames and does not modify official evaluation state')
         ),
         'model': {
-            'param_count': int(sum(p.numel() for p in model.parameters())),
+            'param_count': num_parameters,
             'num_cascades': model.num_cascades,
             'cg_iterations': model.cg_iterations,
             'cg_lambda': model.cg_lambda,
@@ -420,5 +419,24 @@ def run_evaluate(
         with open(out_path, 'w', encoding='utf-8') as f:
             json.dump(summary, f, indent=2, ensure_ascii=False)
         print(f'[saved] {out_path}', flush=True)
-    print('[summary]', json.dumps({k: v for k, v in summary.items() if k != 'per_volume'}, indent=2, ensure_ascii=False), flush=True)
+
+    def _summary_value(name: str, value, spec: str) -> str:
+        if value is None:
+            return f'{name}=N/A'
+        if spec == 'int':
+            return f'{name}={int(value)}'
+        return f'{name}={float(value):{spec}}'
+    summary_line = ' '.join([
+        _summary_value('mag_l1', aggregated.get('mag_l1'), '.6f'),
+        _summary_value('psnr', aggregated.get('psnr'), '.3f'),
+        _summary_value('ssim', aggregated.get('ssim'), '.4f'),
+        _summary_value('nrmse', aggregated.get('nrmse'), '.4f'),
+        _summary_value('kspace_residual', aggregated.get('kspace_residual'), '.3e'),
+        _summary_value('avg_frame_inference_ms', timing['avg_frame_inference_ms'], '.3f'),
+        _summary_value('first_frame_latency_ms', timing['first_frame_ms'], '.3f'),
+        _summary_value('steady_state_latency_ms', timing['steady_frame_ms'], '.3f'),
+        _summary_value('peak_memory_mb', peak_mb, '.2f'),
+        _summary_value('num_parameters', num_parameters, 'int'),
+    ])
+    print(f'[summary] {summary_line}', flush=True)
     return 0

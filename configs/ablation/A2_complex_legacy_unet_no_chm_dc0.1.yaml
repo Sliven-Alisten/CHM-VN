@@ -72,7 +72,7 @@ trainer:
   seed: 42
   device: cuda
   output_dir: runs/ablation/A2_complex_legacy_unet_no_chm_dc0.1
-  log_every: 1
+  debug_logging: false
   amp: false
   compile: true
   grad_diag_interval: 0

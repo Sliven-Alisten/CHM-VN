@@ -205,6 +205,9 @@ class TestConfigAndParser(unittest.TestCase):
         self.assertFalse(t['amp'])
         self.assertTrue(t['compile'])
         self.assertEqual(t['grad_diag_interval'], 0)
+        self.assertFalse(t['debug_logging'])
+        self.assertNotIn('log_every', t)
+        self.assertNotIn('log_volumes', t)
         self.assertNotIn('normalize_for_loss', t)
         self.assertNotIn('lambda_init', t)
         self.assertEqual(cfg['data']['root'], '../data')
@@ -222,6 +225,10 @@ class TestConfigAndParser(unittest.TestCase):
         self.assertAlmostEqual(cfg['trainer']['lr'], 1e-4)
         self.assertFalse(cfg['model']['use_chm'])
         self.assertEqual(cfg['model']['image_representation'], 'magnitude')
+        # Legacy logging keys are ignored so old checkpoints/configs still validate.
+        legacy_cfg = load_config(CONFIG_FILE, ['trainer.log_every=2', 'trainer.log_volumes=true'])
+        self.assertNotIn('log_every', legacy_cfg['trainer'])
+        self.assertNotIn('log_volumes', legacy_cfg['trainer'])
         bad_overrides = [
             ['model.old_key=1'],
             ['model.lambda_init=0.1'],
@@ -264,6 +271,7 @@ class TestConfigAndParser(unittest.TestCase):
             ['trainer.warmup_fraction=1.0'],
             ['trainer.grad_clip=0'],
             ['trainer.amp=maybe'],
+            ['trainer.debug_logging=maybe'],
             ['trainer.grad_diag_interval=-1'],
             ['data.val_fraction=0.3'],
             ['data.train_fraction=0.7'],
@@ -1720,15 +1728,31 @@ class TestLossesMetricsAndTraining(unittest.TestCase):
                 f'data.root={root}', f'data.split_manifest={manifest}',
                 'model.num_cascades=2', 'model.cg_iterations=2', 'model.history_length=2',
                 'trainer.device=' + str(DEVICE), 'trainer.lr=1e-3', 'trainer.min_lr=1e-5',
-                'trainer.warmup_fraction=0.5', 'trainer.log_every=1', 'trainer.seed=42',
+                'trainer.warmup_fraction=0.5', 'trainer.seed=42',
                 'data.acceleration=4', 'data.calib_lines=8', 'data.sens_smooth_sigma=1.0',
             ]
             cfg = load_config(CONFIG_FILE, base_sets + ['trainer.epochs=2', f'trainer.output_dir={out}'])
             splits = resolve_split(cfg)
             train_count = len(splits['train'])
-            with redirect_stdout(io.StringIO()):
+            train_buf = io.StringIO()
+            with redirect_stdout(train_buf):
                 rc = run_train(cfg)
             self.assertEqual(rc, 0)
+            train_out = train_buf.getvalue()
+            self.assertRegex(
+                train_out,
+                r'Epoch \[001/002\] \| LR: \d\.\d{2}e[+-]\d{2} \| Time: \d+\.\d{2}s',
+            )
+            self.assertRegex(
+                train_out,
+                r'Train \| Loss: \d+\.\d{6} \| L1: \d+\.\d{6} \| SSIM-L: \d+\.\d{6} \| DC: \d+\.\d{6}',
+            )
+            self.assertRegex(
+                train_out,
+                r'Val   \| Loss: \d+\.\d{6} \| PSNR: \d+\.\d{3} \| SSIM: \d+\.\d{4} '
+                r'\| NRMSE: \d+\.\d{4} \| KRes: \d\.\d{3}e[+-]\d{2}',
+            )
+            self.assertFalse((out / 'debug_metrics.jsonl').exists())
             ckpt_dir = out / 'checkpoints'
             for name in ('last.pt', 'best_psnr.pt', 'best_ssim.pt'):
                 self.assertTrue((ckpt_dir / name).is_file(), name)
@@ -1742,39 +1766,24 @@ class TestLossesMetricsAndTraining(unittest.TestCase):
             self.assertEqual(last['scheduler']['last_epoch'], 2 * train_count)
             self.assertEqual(last['optimizer']['param_groups'][0]['lr'], last['config']['trainer']['min_lr'])
             records = [json.loads(line) for line in (out / 'metrics.jsonl').read_text().splitlines() if line.strip()]
-            vol_records = [r for r in records if r.get('type') == 'volume']
-            epoch_records = [r for r in records if r.get('type') == 'epoch']
-            self.assertEqual(len(epoch_records), 2)
-            self.assertEqual(len(vol_records), 2 * 2)
-            for r in vol_records:
-                for key in ('epoch', 'volume_id', 'frames', 'global_step', 'lr', 'l1_loss', 'ssim_loss',
-                            'dc_loss', 'total_loss', 'kspace_residual', 'grad_norm_before_clip',
-                            'grad_clip_ratio', 'gate_alpha', 'linear_system_relative_residual',
-                            'alpha_mean', 'alpha_std', 'gate_mean', 'gate_std'):
-                    self.assertIn(key, r)
-                self.assertEqual(len(r['gate_alpha']), 2)
-                for num_key in ('kspace_residual', 'grad_norm_before_clip', 'grad_clip_ratio',
-                                'linear_system_relative_residual', 'alpha_mean', 'alpha_std',
-                                'gate_mean', 'gate_std'):
-                    self.assertTrue(math.isfinite(float(r[num_key])), num_key)
-                self.assertTrue(0.0 <= r['gate_mean'] <= 1.0)
-                self.assertTrue(0.0 <= r['gate_std'] <= 0.5)
-            for r in epoch_records:
-                for key in ('epoch', 'global_step', 'lr', 'train_l1_loss', 'train_ssim_loss',
-                            'train_dc_loss', 'train_total_loss', 'train_kspace_residual',
-                            'train_grad_norm_mean', 'train_grad_norm_max', 'train_grad_clip_ratio_mean',
-                            'gate_alpha', 'val_psnr', 'val_ssim', 'val_nrmse', 'val_l1_loss',
-                            'val_ssim_loss', 'val_dc_loss', 'val_total_loss', 'val_kspace_residual',
-                            'train_linear_system_relative_residual', 'alpha_mean', 'alpha_std',
-                            'gate_mean', 'gate_std', 'avg_frame_inference_ms', 'val_avg_frame_inference_ms',
-                            'best_psnr', 'best_ssim'):
-                    self.assertIn(key, r)
-                    if key not in ('gate_alpha',):
-                        self.assertTrue(math.isfinite(float(r[key])), key)
-                self.assertGreater(r['avg_frame_inference_ms'], 0.0)
+            expected_epoch_keys = {
+                'epoch', 'lr', 'train_l1_loss', 'train_ssim_loss', 'train_dc_loss',
+                'train_total_loss', 'val_total_loss', 'val_psnr', 'val_ssim', 'val_nrmse',
+                'val_kspace_residual', 'epoch_seconds',
+            }
+            self.assertEqual(len(records), 2)
+            for r in records:
+                self.assertEqual(set(r.keys()), expected_epoch_keys)
+                self.assertIsInstance(r['epoch'], int)
+                for key in expected_epoch_keys - {'epoch'}:
+                    self.assertIsInstance(r[key], float, key)
+                    self.assertTrue(math.isfinite(r[key]), key)
+                self.assertGreater(r['lr'], 0.0)
+                self.assertGreater(r['epoch_seconds'], 0.0)
+            self.assertEqual(last['metrics'], records[-1])
             # Best checkpoints track best validation metrics in epoch records.
-            exp_best_psnr = max(r['val_psnr'] for r in epoch_records)
-            exp_best_ssim = max(r['val_ssim'] for r in epoch_records)
+            exp_best_psnr = max(r['val_psnr'] for r in records)
+            exp_best_ssim = max(r['val_ssim'] for r in records)
             self.assertAlmostEqual(last['best_metrics']['best_psnr'], exp_best_psnr, places=6)
             self.assertAlmostEqual(last['best_metrics']['best_ssim'], exp_best_ssim, places=6)
             best_psnr_ckpt = load_checkpoint(ckpt_dir / 'best_psnr.pt')
@@ -1786,9 +1795,11 @@ class TestLossesMetricsAndTraining(unittest.TestCase):
             final_model = build_model(last['config']).to(DEVICE)
             final_model.load_state_dict(last['model'], strict=True)
             final_val = _validate(final_model, splits['val'], last['config'], DEVICE)
-            for key in ('psnr', 'ssim', 'nrmse', 'mag_l1', 'l1_loss', 'ssim_loss', 'dc_loss',
-                        'total_loss', 'kspace_residual'):
-                self.assertAlmostEqual(epoch_records[-1][f'val_{key}'], final_val[key], places=5)
+            for key, rec_key in (
+                ('psnr', 'val_psnr'), ('ssim', 'val_ssim'), ('nrmse', 'val_nrmse'),
+                ('total_loss', 'val_total_loss'), ('kspace_residual', 'val_kspace_residual'),
+            ):
+                self.assertAlmostEqual(records[-1][rec_key], final_val[key], places=5)
 
             # Resume from epoch-1 checkpoint into epoch 2.
             out_res = tmp / 'run_resume'
@@ -1806,10 +1817,19 @@ class TestLossesMetricsAndTraining(unittest.TestCase):
             with redirect_stdout(buf):
                 self.assertEqual(run_train(cfg2), 0)
             self.assertIn('[resume]', buf.getvalue())
+            self.assertIn('Epoch [002/002]', buf.getvalue())
             ck2 = load_checkpoint(out_res / 'checkpoints' / 'last.pt')
             self.assertEqual(ck2['epoch'], 2)
             self.assertEqual(ck2['global_step'], 2 * len(splits['train']))
             self.assertGreaterEqual(ck2['best_metrics']['best_psnr'], best_before['best_psnr'])
+            resumed_records = [
+                json.loads(line) for line in (out_res / 'metrics.jsonl').read_text().splitlines()
+                if line.strip()
+            ]
+            self.assertEqual([r['epoch'] for r in resumed_records], [1, 2])
+            for r in resumed_records:
+                self.assertEqual(set(r.keys()), expected_epoch_keys)
+            self.assertEqual(ck2['metrics'], resumed_records[-1])
             # Resume with incompatible model config raises clearly.
             cfg_bad = load_config(CONFIG_FILE, base_sets + [
                 'trainer.epochs=2', f'trainer.output_dir={out_res}',
@@ -1835,8 +1855,14 @@ class TestLossesMetricsAndTraining(unittest.TestCase):
                     save_preds=str(pred_dir), output=str(eval_json),
                 )
             self.assertEqual(rc_eval, 0)
-            self.assertIn('[summary]', eval_buf.getvalue())
-            self.assertIn('avg_frame_inference_ms', eval_buf.getvalue())
+            eval_out = eval_buf.getvalue()
+            self.assertIn('[summary]', eval_out)
+            for key in ('mag_l1', 'psnr', 'ssim', 'nrmse', 'kspace_residual',
+                        'avg_frame_inference_ms', 'first_frame_latency_ms',
+                        'steady_state_latency_ms', 'peak_memory_mb', 'num_parameters'):
+                self.assertIn(key, eval_out)
+            self.assertNotIn('[eval]', eval_out)
+            self.assertNotIn('per_volume', eval_out)
             summary = json.loads(eval_json.read_text())
             self.assertIn('avg_frame_inference_ms', summary)
             res = summary['resources']
@@ -1928,28 +1954,38 @@ class TestLossesMetricsAndTraining(unittest.TestCase):
                 f'data.root={root}', f'data.split_manifest={manifest}',
                 'model.use_chm=false', 'model.num_cascades=2', 'model.cg_iterations=1',
                 f'trainer.device={DEVICE}', 'trainer.epochs=1', f'trainer.output_dir={out}',
+                'trainer.debug_logging=true',
                 'data.acceleration=4', 'data.calib_lines=8', 'data.sens_smooth_sigma=1.0',
             ])
             self.assertFalse(cfg['model']['use_chm'])
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(run_train(cfg), 0)
             records = [json.loads(line) for line in (out / 'metrics.jsonl').read_text().splitlines() if line.strip()]
-            vols = [r for r in records if r.get('type') == 'volume']
-            eps = [r for r in records if r.get('type') == 'epoch']
-            self.assertTrue(vols)
-            for r in vols:
-                for key in ('kspace_residual', 'linear_system_relative_residual',
-                            'grad_norm_before_clip', 'grad_clip_ratio'):
-                    self.assertIn(key, r)
-                    self.assertTrue(math.isfinite(float(r[key])))
-                self.assertIsNone(r['gate_mean'])
-                self.assertIsNone(r['gate_std'])
-                self.assertIsNone(r['alpha_mean'])
-                self.assertIsNone(r['alpha_std'])
-                self.assertEqual(r['gate_alpha'], [])
-            self.assertEqual(len(eps), 1)
-            self.assertTrue(math.isfinite(float(eps[0]['avg_frame_inference_ms'])))
-            self.assertTrue(math.isfinite(float(eps[0]['train_linear_system_relative_residual'])))
+            expected_epoch_keys = {
+                'epoch', 'lr', 'train_l1_loss', 'train_ssim_loss', 'train_dc_loss',
+                'train_total_loss', 'val_total_loss', 'val_psnr', 'val_ssim', 'val_nrmse',
+                'val_kspace_residual', 'epoch_seconds',
+            }
+            self.assertEqual(len(records), 1)
+            self.assertEqual(set(records[0].keys()), expected_epoch_keys)
+            for key in expected_epoch_keys - {'epoch'}:
+                self.assertTrue(math.isfinite(float(records[0][key])), key)
+            debug_records = [
+                json.loads(line) for line in (out / 'debug_metrics.jsonl').read_text().splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(debug_records), 1)
+            debug_rec = debug_records[0]
+            self.assertEqual(set(debug_rec.keys()), {
+                'epoch', 'global_step', 'train_grad_norm_mean', 'train_grad_norm_max',
+                'train_grad_clip_scale_mean', 'gate_alpha', 'gate_mean', 'lr_next',
+            })
+            for key in ('train_grad_norm_mean', 'train_grad_norm_max',
+                        'train_grad_clip_scale_mean', 'lr_next'):
+                self.assertTrue(math.isfinite(float(debug_rec[key])), key)
+            self.assertTrue(0.0 < debug_rec['train_grad_clip_scale_mean'] <= 1.0)
+            self.assertEqual(debug_rec['gate_alpha'], [])
+            self.assertIsNone(debug_rec['gate_mean'])
 
 
 
@@ -2399,7 +2435,7 @@ class TestNewRequirements(unittest.TestCase):
                 'model.threshold_warmup_start_ratio=0.0', 'model.threshold_warmup_end_ratio=0.6',
                 'model.threshold_warmup_start_threshold=0.0',
                 'trainer.device=' + str(DEVICE), 'trainer.lr=1e-3', 'trainer.min_lr=1e-5',
-                'trainer.warmup_fraction=0.5', 'trainer.log_every=1', 'trainer.seed=42',
+                'trainer.warmup_fraction=0.5', 'trainer.debug_logging=true', 'trainer.seed=42',
                 'data.acceleration=4', 'data.calib_lines=8', 'data.sens_smooth_sigma=1.0',
             ]
             out_direct = tmp / 'direct'
@@ -2426,33 +2462,41 @@ class TestNewRequirements(unittest.TestCase):
             self.assertEqual(ck2['epoch'], 2)
             self.assertEqual(ck2['global_step'], 2)
 
-            def epoch2_vol_records(out_dir):
-                recs = [json.loads(line) for line in (out_dir / 'metrics.jsonl').read_text().splitlines() if line.strip()]
-                return [r for r in recs if r.get('type') == 'volume' and r['epoch'] == 2]
+            def epoch2_debug_record(out_dir):
+                recs = [
+                    json.loads(line) for line in (out_dir / 'debug_metrics.jsonl').read_text().splitlines()
+                    if line.strip()
+                ]
+                matches = [r for r in recs if r['epoch'] == 2]
+                self.assertEqual(len(matches), 1)
+                return matches[0]
 
-            direct_recs = epoch2_vol_records(out_direct)
-            resumed_recs = epoch2_vol_records(out_res)
-            self.assertEqual(len(direct_recs), 1)
-            self.assertEqual(len(resumed_recs), 1)
-            self.assertAlmostEqual(
-                direct_recs[0]['effective_similarity_threshold'],
-                resumed_recs[0]['effective_similarity_threshold'], places=6,
-            )
-            self.assertEqual(direct_recs[0]['chm_stage'], resumed_recs[0]['chm_stage'])
-            self.assertAlmostEqual(direct_recs[0]['warmup_progress'], 0.5, places=6)
-            self.assertAlmostEqual(resumed_recs[0]['warmup_progress'], 0.5, places=6)
-            # New training logs contain all requested fields.
-            rec = resumed_recs[0]
-            for key in (
-                'weighted_l1_loss', 'weighted_ssim_loss', 'weighted_dc_loss', 'gradient_loss',
-                'similarity_mean', 'best_similarity_mean', 'best_similarity_p10',
-                'best_similarity_p50', 'best_similarity_p90', 'selected_count_mean',
-                'zero_match_ratio', 'match_confidence_mean', 'attention_entropy',
-                'gate_mean', 'gate_std', 'alpha_mean', 'alpha_std',
-                'history_injection_ratio', 'effective_similarity_threshold', 'chm_cascade_stats',
-            ):
-                self.assertIn(key, rec)
-            self.assertIn('0', rec['chm_cascade_stats'])
+            direct_debug = epoch2_debug_record(out_direct)
+            resumed_debug = epoch2_debug_record(out_res)
+            self.assertEqual(direct_debug['global_step'], 2)
+            self.assertEqual(resumed_debug['global_step'], 2)
+            self.assertAlmostEqual(direct_debug['lr_next'], resumed_debug['lr_next'], places=12)
+            self.assertEqual(len(direct_debug['gate_alpha']), 1)
+            self.assertEqual(len(resumed_debug['gate_alpha']), 1)
+            self.assertAlmostEqual(direct_debug['gate_alpha'][0], resumed_debug['gate_alpha'][0], places=4)
+            self.assertTrue(0.0 <= resumed_debug['gate_mean'] <= 1.0)
+            self.assertAlmostEqual(direct_debug['gate_mean'], resumed_debug['gate_mean'], places=3)
+            self.assertAlmostEqual(direct_debug['train_grad_clip_scale_mean'], resumed_debug['train_grad_clip_scale_mean'], places=3)
+
+            def epoch2_record(out_dir):
+                recs = [
+                    json.loads(line) for line in (out_dir / 'metrics.jsonl').read_text().splitlines()
+                    if line.strip()
+                ]
+                self.assertEqual([r['epoch'] for r in recs], [1, 2])
+                return recs[-1]
+
+            direct_epoch = epoch2_record(out_direct)
+            resumed_epoch = epoch2_record(out_res)
+            self.assertAlmostEqual(direct_epoch['lr'], resumed_epoch['lr'], places=12)
+            self.assertAlmostEqual(direct_epoch['val_psnr'], resumed_epoch['val_psnr'], places=3)
+            self.assertAlmostEqual(direct_epoch['val_ssim'], resumed_epoch['val_ssim'], places=3)
+            self.assertAlmostEqual(direct_epoch['train_total_loss'], resumed_epoch['train_total_loss'], places=3)
 
     def test_partial_chm_cascades_no_chm_fifo_write_once_and_causality(self):
         y, mask, sens = _make_sequence(t=4, c=2, h=32, w=32, seed=37)

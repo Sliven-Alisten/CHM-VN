@@ -94,12 +94,15 @@ TRAINER_DEFAULTS = {
     'seed': 42,
     'device': 'cuda',
     'output_dir': 'runs/streaming_chm',
-    'log_every': 1,
+    'debug_logging': False,
     'amp': False,
     'compile': True,
     'grad_diag_interval': 0,
     'resume': None,
 }
+
+# Legacy trainer logging keys accepted only so old configs/checkpoints can resume.
+_LEGACY_TRAINER_LOG_KEYS = ('log_every', 'log_volumes')
 
 
 _NUMERIC_OVERRIDE_RE = re.compile(r'^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$')
@@ -334,6 +337,10 @@ def _prepare_model(model_cfg) -> dict:
 
 
 def _prepare_trainer(trainer_cfg) -> dict:
+    if isinstance(trainer_cfg, dict):
+        trainer_cfg = {
+            k: v for k, v in trainer_cfg.items() if k not in _LEGACY_TRAINER_LOG_KEYS
+        }
     t = _merge_section('trainer', trainer_cfg, TRAINER_DEFAULTS)
     t['epochs'] = _require_int('trainer.epochs', t['epochs'], minimum=1)
     if not isinstance(t['optimizer'], str) or t['optimizer'].lower() != 'adamw':
@@ -360,7 +367,7 @@ def _prepare_trainer(trainer_cfg) -> dict:
         raise ValueError(f"trainer.device must be a non-empty string, got {t['device']!r}")
     if not isinstance(t['output_dir'], str) or not t['output_dir'].strip():
         raise ValueError(f"trainer.output_dir must be a non-empty string, got {t['output_dir']!r}")
-    t['log_every'] = _require_int('trainer.log_every', t['log_every'], minimum=1)
+    t['debug_logging'] = _require_bool('trainer.debug_logging', t['debug_logging'])
     t['amp'] = _require_bool('trainer.amp', t['amp'])
     t['compile'] = _require_bool('trainer.compile', t['compile'])
     t['grad_diag_interval'] = _require_int(

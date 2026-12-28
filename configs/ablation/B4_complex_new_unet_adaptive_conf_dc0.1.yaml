@@ -71,7 +71,7 @@ trainer:
   seed: 42
   device: cuda
   output_dir: runs/ablation/B4_complex_new_unet_adaptive_conf_dc0.1
-  log_every: 1
+  debug_logging: false
   amp: false
   compile: true
   grad_diag_interval: 0

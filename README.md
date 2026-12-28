@@ -225,7 +225,7 @@ g=\sigma\left(\operatorname{Conv}_{1\times1}\left(
 - $0.05<p<0.20$：阈值从 `threshold_warmup_start_threshold`（默认 0.0）线性升到目标阈值 0.60，同时置信度混合系数从 0 线性升到 1，逐步启用阈值与置信度机制。
 - $p\ge0.20$：使用目标阈值 0.60 与完整显式置信度。
 - 起始阈值默认 0.0 由余弦相似度范围 $[-1,1]$ 与随机/初期 Q/K 分数集中分布在 0 附近设计，可通过 `threshold_warmup_start_threshold` 覆盖为基于训练集统计的合理值；阈值从不使用测试集确定。
-- `global_step` 保存在 checkpoint 中，resume 后预热进度按同一公式恢复；训练日志记录每帧/vol/epoch 实际使用的 `effective_similarity_threshold`（fixed_topk 阶段为 `null`，ramp/target 为数值）。
+- `global_step` 保存在 checkpoint 中，resume 后预热进度按同一公式恢复；`model.step(return_diagnostics=True)` 仍返回 `effective_similarity_threshold` 与 `chm_stage` 等诊断字段（fixed_topk 阶段阈值为 `null`，ramp/target 为数值），默认训练日志不再输出这些字段。
 - 训练中的验证与正式推理均明确采用**固定目标阈值策略**（不启用 warmup，不依赖进度）。
 - 仅当 `threshold_warmup_enabled` 且 `selection_mode=adaptive_threshold` 时启用预热；固定 Top-3 配置本身不启用预热。
 
@@ -236,7 +236,7 @@ g=\sigma\left(\operatorname{Conv}_{1\times1}\left(
 ### 4.8 显存与性能
 
 - 新 Bottleneck 为 1/4 分辨率（默认 64 通道），空间 patch 数约为旧 1/8 分辨率的 4 倍。CHM 仅做局部窗口搜索与向量化 gather/topk/masked softmax，支持按 Query Patch 分块（默认 512），避免全局注意力矩阵与不必要特征复制。
-- 训练统计通过 detached GPU 标量张量累积，每个 volume 结束后统一转换；关闭诊断时（`return_diagnostics=False`）不计算统计；训练日志默认不保存完整 attention matrix。
+- 训练默认关闭诊断（`trainer.debug_logging=false`）：eager 路径以 `return_diagnostics=False` 调用 `model.step`，CUDA Graph 路径跳过诊断统计计算与累积，避免额外的 GPU 同步；开启 `trainer.debug_logging=true` 时才计算并写入 `debug_metrics.jsonl`；训练日志不保存完整 attention matrix。
 - 可选训练 AMP：`trainer.amp=true`（默认 false），U-Net 使用 autocast，CHM 数值计算、复数转换与 CG 保持 float32/complex64。
 - 进一步性能优化（默认启用）：`trainer.compile=true` 时对满足尺寸阈值的 CUDA 训练形状（`H*W >= 65536`，按帧数选取最多 3 个常见 `(C,H,W)`，总像素预算 `3*448*256`）使用 **CUDA Graph 捕获整帧训练步骤**（单帧 B=1 的 SENSE、10 Cascade 的 Encoder/CHM/Decoder/CG、历史特征编码、损失与反向传播一并捕获；每帧一次前向回放 + 一次反向回放，历史 FIFO 在反向入队后更新，数值检查 `check=False` 不做主机同步）。阶段由固定 Top-K 切换到自适应阈值时释放旧图并按新选择模式重新捕获；形状过小、AMP、`grad_diag_interval>0`、`compile=false` 或捕获失败时自动回退原 eager 路径。验证/评价/推理（`_validate`、`evaluate_streaming_chm.py`、`infer_streaming_chm.py`，含 `bypass_chm` / `wrong_history`）捕获仅前向的 CUDA Graph，逐帧输出与 eager 完全一致。此外：训练/验证数据加载使用后台线程预取 HDF5 与 GRO 掩码并 pinned 异步拷贝；偶数 H/W 的 SENSE 使用相位折叠等价中心化 FFT 路径；CG 使用实/虚交错视图并对数学校验提供 `check=False` 延迟检查；SSIM 7×7 均匀核按 dtype/device 缓存且不再在捕获期间构造主机张量；`estimate_sens_from_kspace` 仅在 `verbose=True` 时统计 ACS 覆盖率；默认 `patch_chunk_size=1024`。可通过 `--set trainer.compile=false` 关闭 CUDA Graph 加速或减小 `patch_chunk_size` 以适配小显存。
 
@@ -326,6 +326,7 @@ return x, state
 | epochs / optimizer / lr / min_lr / weight_decay | 150 / AdamW / 3e-4 / 1e-6 / 1e-4 |
 | warmup_fraction / scheduler / grad_clip | 0.05 / cosine / 1.0 |
 | amp / compile / grad_diag_interval | `false` / `true` / 0（0 关闭低频共享梯度诊断；`compile` 启用整帧训练/推理 CUDA Graph 加速，小尺寸/AMP/`grad_diag_interval>0` 自动回退 eager） |
+| debug_logging | `false`（默认仅输出精简 epoch 日志；设为 `true` 时额外写入 `debug_metrics.jsonl`） |
 | seed / device / output_dir | 42 / cuda / `runs/streaming_chm` |
 | data.root / split_manifest / acceleration | `../data` / `splits/split_manifest.json` / 8 |
 | calib_lines / sens_smooth_sigma / sens_eps | 16 / 2.0 / 1e-6 |
@@ -334,19 +335,22 @@ return x, state
 
 ## 8. 训练日志、评价指标与诊断
 
-### 8.1 训练日志新增字段
+### 8.1 训练日志与调试日志
 
-保留原有全部日志字段，并在 volume 与 epoch 记录中增加：
+默认每个 epoch 在终端输出三行，并向 `metrics.jsonl` 写入一条合法 JSON（JSONL 保留原始数值精度，仅终端做小数位格式化）：
 
-`similarity_mean`、`best_similarity_mean`、`best_similarity_p10`、`best_similarity_p50`、`best_similarity_p90`、`selected_count_mean`、`zero_match_ratio`、`match_confidence_mean`、`attention_entropy`、`gate_mean`、`gate_std`、`alpha_mean`、`alpha_std`、`history_injection_ratio`、`effective_similarity_threshold`、`weighted_l1_loss`、`weighted_ssim_loss`、`weighted_dc_loss`、`gradient_loss`。
+```text
+Epoch [002/150] | LR: 8.00e-05 | Time: 146.06s
+Train | Loss: 0.114613 | L1: 0.050294 | SSIM-L: 0.367814 | DC: 0.008151
+Val   | Loss: 0.099813 | PSNR: 21.682 | SSIM: 0.6803 | NRMSE: 0.4655 | KRes: 4.856e-03
+```
 
-- 统计只覆盖有效历史与有效空间位置；无历史的首帧不计入 CHM 统计（通过 `history_frames` 区分），存在历史但匹配失败的位置计入 `zero_match_ratio` 与低置信度/零注入。
-- `history_injection_ratio = ||F_out - F||_2 / (||F||_2 + eps)`。
-- `attention_entropy` 为 Temporal Router 有效历史分布熵；`selected_count_mean`、`zero_match_ratio` 对所有有效 Query-历史对统计。
-- 支持按 Cascade 汇总：volume/epoch 日志包含 `chm_cascade_stats`（键为生效 Cascade 索引字符串，字段同上 + `effective_similarity_threshold`）；顶层字段为生效 Cascade 的平均。
-- 统计量以 detached 标量张量在 GPU 累积，volume 末统一转为 Python 数值，默认不保存完整 attention matrix。
-- 控制台日志仅在每个 epoch 输出一行必要指标（训练 L1/SSIM/DC/Grad/Total、验证 PSNR/SSIM/NRMSE/HFEN/GradMAE/kspace residual、zero_match、当前阈值与最佳指标），不再逐 volume 打印；完整逐 volume 与逐 Cascade 明细仍写入 `metrics.jsonl`。
-- 可选低频共享编码器梯度诊断：`trainer.grad_diag_interval > 0` 时，每隔 N 个 optimizer step 在带历史帧上分别计算图像损失项与 DC Loss 在共享 `encoder.*` 参数上的梯度范数，输出 `shared_grad_norm_image`、`shared_grad_norm_dc`（默认 0 关闭）。
+- 默认 epoch 字段：`epoch`、`lr`、`train_l1_loss`、`train_ssim_loss`、`train_dc_loss`、`train_total_loss`、`val_total_loss`、`val_psnr`、`val_ssim`、`val_nrmse`、`val_kspace_residual`、`epoch_seconds`。PSNR 保留 3 位小数、SSIM/NRMSE 保留 4 位小数、Loss 保留 6 位小数，LR 与 k-space residual 使用科学计数法。
+- 固定的数据划分、模型、优化器、scheduler 与损失配置只在训练开始时输出一次；产生新的最佳 PSNR/SSIM checkpoint 时额外输出一条 `[best]` 提示。`global_step`、`best_psnr`、`best_ssim`、optimizer/scheduler 状态与 `rng_state` 仍完整保存于 checkpoint（`metrics` 字段为该 epoch 的精简记录）。
+- 旧版 `metrics.jsonl` 的 `type`、`global_step`、`lr_next`、`train_frames`、`train_volumes`、`train_kspace_residual`、梯度统计、`gate_alpha`、`scheduler`、`best_psnr`、`best_ssim`、`val_mag_l1*`、`val_l1_loss`、`val_ssim_loss`、`val_dc_loss` 及逐 volume/逐 Cascade 明细不再默认输出；`log_every`/`log_volumes` 配置键已移除（旧配置/旧 checkpoint 中的这两个键在校验时被忽略，以保证 resume 兼容）。
+- `trainer.debug_logging`（默认 `false`）：开启后额外写入独立文件 `debug_metrics.jsonl`，每 epoch 一条，字段为 `epoch`、`global_step`、`train_grad_norm_mean`、`train_grad_norm_max`、`train_grad_clip_scale_mean`、`gate_alpha`、`gate_mean`（无 CHM 时为 `null`，`gate_alpha` 为 `[]`）、`lr_next`；当 `trainer.grad_diag_interval > 0` 时额外写入 `shared_grad_norm_image`、`shared_grad_norm_dc`。`train_grad_clip_scale_mean` 是梯度裁剪缩放系数的 epoch 均值（未触发裁剪时为 1.0），不是触发裁剪的步数比例。
+- 调试信息不会混入终端默认输出或 `metrics.jsonl`；关闭 `debug_logging` 时跳过仅用于调试的额外统计计算与 GPU 同步（如读取逐 Cascade `alpha`、`return_diagnostics`、CUDA Graph 诊断累积）。
+- 可选低频共享编码器梯度诊断：`trainer.grad_diag_interval > 0` 且 `trainer.debug_logging=true` 时，每隔 N 个 optimizer step 在带历史帧上分别计算图像损失项与 DC Loss 在共享 `encoder.*` 参数上的梯度范数（默认 0 关闭）。
 
 ### 8.2 评价指标
 
@@ -356,7 +360,7 @@ return x, state
 - **Gradient MAE**：物理幅度单位下的 `0.5*(mean|dx(pred)-dx(gt)| + mean|dy(pred)-dy(gt)|)`。
 - **HFEN**：统一 LoG 滤波器：`kernel_size=15`、`sigma=1.5`、`normalization='zero_mean_l1'`（核零均值、L1 归一化）、zero padding；按每帧 GT 最大值归一化后计算 `||LoG(pred)-LoG(gt)||_2 / (||LoG(gt)||_2 + eps)`。滤波器参数记录在评价 JSON 的 `metric_definitions.hfen_log_filter` 中。
 
-评价 JSON 新增 `metrics_first_frame`（每个序列首帧）、`metrics_with_history`（实际可用历史帧）、`metrics_no_history`（无可用历史帧）分组汇总，并记录 `history_mode` / `offline_diagnostic`；每 volume 记录 `history_frames`。计时口径与旧版一致：eval + inference_mode、预热后重置 FIFO、CUDA 使用 events、CPU 使用 perf_counter，计时完整 `model.step`（含 SENSE/CG/全部 Cascade/CHM/FIFO），不含 I/O、mask/sens 预处理、指标计算与保存。
+评价 JSON 新增 `metrics_first_frame`（每个序列首帧）、`metrics_with_history`（实际可用历史帧）、`metrics_no_history`（无可用历史帧）分组汇总，并记录 `history_mode` / `offline_diagnostic`；每 volume 记录 `history_frames`。计时口径与旧版一致：eval + inference_mode、预热后重置 FIFO、CUDA 使用 events、CPU 使用 perf_counter，计时完整 `model.step`（含 SENSE/CG/全部 Cascade/CHM/FIFO），不含 I/O、mask/sens 预处理、指标计算与保存。测试阶段终端默认仅输出整个测试集的一行汇总：`[summary] mag_l1=... psnr=... ssim=... nrmse=... kspace_residual=... avg_frame_inference_ms=... first_frame_latency_ms=... steady_state_latency_ms=... peak_memory_mb=... num_parameters=...`，不再逐 volume 打印 `[eval]` 行或完整 JSON；`--output` 文件仍保留完整汇总、分组指标与 `per_volume` 明细。
 
 ### 8.3 推理诊断模式
 
