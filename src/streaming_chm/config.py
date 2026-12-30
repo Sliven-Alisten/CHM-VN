@@ -182,349 +182,332 @@ def _prepare_data(data_cfg) -> dict:
     d = _merge_section('data', data_cfg, DATA_DEFAULTS)
     if not isinstance(d['root'], str) or not d['root'].strip():
         raise ValueError(f"data.root must be a non-empty string, got {d['root']!r}")
-    if d['split_manifest'] is …37931 tokens truncated…onfig."""
+    if d['split_manifest'] is not None and not isinstance(d['split_manifest'], str):
+        raise ValueError('data.split_manifest must be a string or null')
+    _require_int('data.split_seed', d['split_seed'])
+    fractions = []
+    for key in ('train_fraction', 'val_fraction', 'test_fraction'):
+        fractions.append(_require_number(f'data.{key}', d[key], minimum=0.0))
+    if abs(sum(fractions) - 1.0) > 1e-6:
+        raise ValueError(f'data train/val/test fractions must sum to 1.0, got {fractions}')
+    for key in ('train_files', 'val_files', 'test_files'):
+        if not isinstance(d[key], list) or any(not isinstance(v, str) for v in d[key]):
+            raise ValueError(f'data.{key} must be a list of file paths')
+    for key in ('max_frames', 'max_train_volumes', 'max_val_volumes'):
+        if d[key] is not None:
+            d[key] = _require_int(f'data.{key}', d[key], minimum=1)
+    d['acceleration'] = _require_int('data.acceleration', d['acceleration'], minimum=1)
+    if d['sampling_mode'] not in ('gro', 'gro_acs'):
+        raise ValueError("data.sampling_mode must be 'gro' or 'gro_acs'")
+    d['acs_lines'] = _require_int('data.acs_lines', d['acs_lines'], minimum=1)
+    _require_int('data.mask_seed', d['mask_seed'])
+    if d['calib_lines'] is not None:
+        d['calib_lines'] = _require_int('data.calib_lines', d['calib_lines'], minimum=1)
+        if d['sampling_mode'] == 'gro_acs' and d['calib_lines'] > d['acs_lines']:
+            raise ValueError('data.calib_lines must be <= data.acs_lines when sampling_mode=gro_acs')
+    _require_number('data.sens_smooth_sigma', d['sens_smooth_sigma'], minimum=0.0)
+    _require_number('data.sens_eps', d['sens_eps'], minimum=0.0, strict=True)
+    return d
 
-from __future__ import annotations
 
-from tests._support import (
-    CHECKPOINT_FORMAT,
-    CONFIG_FILE,
-    DATA_DEFAULTS,
-    MODEL_DEFAULTS,
-    Path,
-    StreamingCHM,
-    TRAINER_DEFAULTS,
-    load_checkpoint,
-    load_config,
-    mock,
-    parse_override_value,
-    tempfile,
-    torch,
-    unittest,
-    validate_config,
-    yaml,
-)
+def _prepare_model(model_cfg) -> dict:
+    m = _merge_section('model', model_cfg, MODEL_DEFAULTS)
+    m['num_cascades'] = _require_int('model.num_cascades', m['num_cascades'], minimum=1)
+    m['cg_iterations'] = _require_int('model.cg_iterations', m['cg_iterations'], minimum=0, maximum=5)
+    m['history_length'] = _require_int('model.history_length', m['history_length'], minimum=0)
+    m['use_chm'] = _require_bool('model.use_chm', m['use_chm'])
+    if m['image_representation'] not in ('magnitude', 'complex_ri'):
+        raise ValueError(
+            "model.image_representation must be 'magnitude' or 'complex_ri', "
+            f"got {m['image_representation']!r}"
+        )
+    if not isinstance(m['input_channels'], int) or isinstance(m['input_channels'], bool):
+        raise ValueError('model.input_channels must be an integer')
+    if not isinstance(m['output_channels'], int) or isinstance(m['output_channels'], bool):
+        raise ValueError('model.output_channels must be an integer')
+    if m['image_representation'] == 'complex_ri':
+        if m['input_channels'] != 2 or m['output_channels'] != 2:
+            raise ValueError(
+                'model.image_representation=complex_ri requires model.input_channels=2 and '
+                f"model.output_channels=2, got {m['input_channels']}/{m['output_channels']}"
+            )
+    else:
+        if m['input_channels'] != 1 or m['output_channels'] != 1:
+            raise ValueError(
+                'model.image_representation=magnitude requires model.input_channels=1 and '
+                f"model.output_channels=1, got {m['input_channels']}/{m['output_channels']}"
+            )
+    channels = m['encoder_channels']
+    if not isinstance(channels, (list, tuple)) or len(channels) == 0:
+        raise ValueError(f"model.encoder_channels must be a non-empty list of positive ints, got {channels!r}")
+    out_channels = []
+    for value in channels:
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f'model.encoder_channels entries must be positive integers, got {channels!r}')
+        out_channels.append(int(value))
+    m['encoder_channels'] = out_channels
+    m['num_pool_layers'] = _require_int('model.num_pool_layers', m['num_pool_layers'], minimum=1)
+    if len(out_channels) != m['num_pool_layers'] + 1:
+        raise ValueError(
+            f"len(model.encoder_channels) must equal model.num_pool_layers + 1 = "
+            f"{m['num_pool_layers'] + 1}, got {len(out_channels)}"
+        )
+    m['normalization'] = canonical_normalization(m['normalization'])
+    m['activation'] = canonical_activation(m['activation'])
+    indices = m['chm_cascade_indices']
+    if indices is not None:
+        if not isinstance(indices, (list, tuple)):
+            raise ValueError('model.chm_cascade_indices must be null or a list of cascade indices')
+        seen = set()
+        normalized_indices = []
+        for idx in indices:
+            if isinstance(idx, bool) or not isinstance(idx, int):
+                raise ValueError(f'model.chm_cascade_indices entries must be integers, got {indices!r}')
+            if idx < 0 or idx >= m['num_cascades']:
+                raise ValueError(
+                    f"model.chm_cascade_indices entry {idx} out of range [0, {m['num_cascades'] - 1}]"
+                )
+            if idx in seen:
+                raise ValueError(f'Duplicate cascade index {idx} in model.chm_cascade_indices')
+            seen.add(idx)
+            normalized_indices.append(idx)
+        m['chm_cascade_indices'] = sorted(normalized_indices)
+    m['patch_size'] = _require_int('model.patch_size', m['patch_size'], minimum=1)
+    m['search_window'] = _require_int('model.search_window', m['search_window'], minimum=1)
+    if m['search_window'] % 2 == 0:
+        raise ValueError(f"model.search_window must be odd, got {m['search_window']}")
+    if isinstance(m['topk'], bool) or not isinstance(m['topk'], int):
+        raise ValueError('model.topk must be an integer')
+    m['topk'] = _require_int('model.topk', m['topk'], minimum=1, maximum=m['search_window'] ** 2)
+    if isinstance(m['max_candidates'], bool) or not isinstance(m['max_candidates'], int):
+        raise ValueError('model.max_candidates must be an integer')
+    m['max_candidates'] = _require_int(
+        'model.max_candidates', m['max_candidates'], minimum=1, maximum=m['search_window'] ** 2
+    )
+    if m['similarity_type'] not in ('scaled_dot_product', 'cosine'):
+        raise ValueError(
+            "model.similarity_type must be 'scaled_dot_product' or 'cosine', "
+            f"got {m['similarity_type']!r}"
+        )
+    if m['selection_mode'] not in ('fixed_topk', 'adaptive_threshold'):
+        raise ValueError(
+            "model.selection_mode must be 'fixed_topk' or 'adaptive_threshold', "
+            f"got {m['selection_mode']!r}"
+        )
+    m['similarity_threshold'] = _require_number('model.similarity_threshold', m['similarity_threshold'])
+    if m['similarity_type'] == 'cosine' and not (-1.0 <= m['similarity_threshold'] <= 1.0):
+        raise ValueError(
+            f"model.similarity_threshold must be in [-1, 1] for cosine, got {m['similarity_threshold']}"
+        )
+    _require_number('model.relative_margin', m['relative_margin'], minimum=0.0)
+    m['temperature'] = _require_number('model.temperature', m['temperature'], minimum=0.0, strict=True)
+    m['confidence_temperature'] = _require_number(
+        'model.confidence_temperature', m['confidence_temperature'], minimum=0.0, strict=True
+    )
+    m['use_match_confidence'] = _require_bool(
+        'model.use_match_confidence', m['use_match_confidence']
+    )
+    _require_number('model.gate_alpha_init', m['gate_alpha_init'], minimum=0.0)
+    m['threshold_warmup_enabled'] = _require_bool(
+        'model.threshold_warmup_enabled', m['threshold_warmup_enabled']
+    )
+    start_ratio = _require_number(
+        'model.threshold_warmup_start_ratio', m['threshold_warmup_start_ratio'], minimum=0.0
+    )
+    end_ratio = _require_number(
+        'model.threshold_warmup_end_ratio', m['threshold_warmup_end_ratio'], minimum=0.0
+    )
+    if not (0.0 <= start_ratio < 1.0) or not (0.0 < end_ratio <= 1.0) or start_ratio >= end_ratio:
+        raise ValueError(
+            'model threshold warmup ratios must satisfy 0 <= start_ratio < end_ratio <= 1, '
+            f'got {start_ratio}, {end_ratio}'
+        )
+    start_thr = _require_number(
+        'model.threshold_warmup_start_threshold', m['threshold_warmup_start_threshold']
+    )
+    if m['similarity_type'] == 'cosine' and not (-1.0 <= start_thr <= 1.0):
+        raise ValueError(
+            'model.threshold_warmup_start_threshold must be in [-1, 1] for cosine, '
+            f'got {start_thr}'
+        )
+    if m['patch_chunk_size'] is not None:
+        m['patch_chunk_size'] = _require_int('model.patch_chunk_size', m['patch_chunk_size'], minimum=1)
+    if m['fft_norm'] != 'ortho':
+        raise ValueError(f"model.fft_norm must be 'ortho', got {m['fft_norm']!r}")
+    if m['sampling_type'] not in ('gro', 'gro_acs'):
+        raise ValueError("model.sampling_type must be 'gro' or 'gro_acs'")
+    for key in ('use_local_align', 'use_temporal_router', 'use_gate'):
+        m[key] = _require_bool(f'model.{key}', m[key])
+    if m['use_chm'] and m['history_length'] < 1:
+        raise ValueError('model.history_length must be >= 1 when model.use_chm=true')
+    return m
 
 
-class TestConfigAndParser(unittest.TestCase):
-    def test_default_config_matches_design(self):
-        cfg = load_config(CONFIG_FILE)
-        m = cfg['model']
-        self.assertEqual(m['num_cascades'], 10)
-        self.assertEqual(m['cg_iterations'], 5)
-        self.assertEqual(m['history_length'], 2)
-        self.assertEqual(m['use_chm'], True)
-        self.assertEqual(m['image_representation'], 'complex_ri')
-        self.assertEqual(m['encoder_channels'], [16, 32, 64])
-        self.assertEqual(m['num_pool_layers'], 2)
-        self.assertEqual(m['input_channels'], 2)
-        self.assertEqual(m['output_channels'], 2)
-        self.assertEqual(m['normalization'], 'groupnorm')
-        self.assertEqual(m['activation'], 'silu')
-        self.assertIsNone(m['chm_cascade_indices'])
-        self.assertEqual(m['patch_size'], 3)
-        self.assertEqual(m['search_window'], 5)
-        self.assertEqual(m['topk'], 3)
-        self.assertEqual(m['similarity_type'], 'cosine')
-        self.assertEqual(m['selection_mode'], 'adaptive_threshold')
-        self.assertAlmostEqual(m['similarity_threshold'], 0.60)
-        self.assertAlmostEqual(m['relative_margin'], 0.10)
-        self.assertEqual(m['max_candidates'], 4)
-        self.assertAlmostEqual(m['temperature'], 0.10)
-        self.assertAlmostEqual(m['confidence_temperature'], 0.10)
-        self.assertTrue(m['use_match_confidence'])
-        self.assertAlmostEqual(m['gate_alpha_init'], 0.01)
-        self.assertTrue(m['threshold_warmup_enabled'])
-        self.assertAlmostEqual(m['threshold_warmup_start_ratio'], 0.05)
-        self.assertAlmostEqual(m['threshold_warmup_end_ratio'], 0.20)
-        self.assertAlmostEqual(m['threshold_warmup_start_threshold'], 0.0)
-        self.assertEqual(m['patch_chunk_size'], 1024)
-        self.assertEqual(m['fft_norm'], 'ortho')
-        self.assertEqual(m['sampling_type'], 'gro_acs')
-        for key in ('lambda_init', 'lambda_eps', 'chm_position', 'share_chm_across_cascades',
-                    'chm_heads', 'share_encoder', 'use_state_align', 'use_fhr'):
-            self.assertNotIn(key, m)
-        t = cfg['trainer']
-        self.assertEqual(t['epochs'], 150)
-        self.assertEqual(t['optimizer'], 'AdamW')
-        self.assertAlmostEqual(t['lr'], 3e-4)
-        self.assertAlmostEqual(t['min_lr'], 1e-6)
-        self.assertAlmostEqual(t['weight_decay'], 1e-4)
-        self.assertAlmostEqual(t['warmup_fraction'], 0.05)
-        self.assertEqual(t['scheduler'], 'cosine')
-        self.assertAlmostEqual(t['grad_clip'], 1.0)
-        self.assertAlmostEqual(t['l1_weight'], 0.8)
-        self.assertAlmostEqual(t['ssim_weight'], 0.2)
-        self.assertAlmostEqual(t['lambda_dc'], 1.0)
-        self.assertAlmostEqual(t['lambda_grad'], 0.0)
-        self.assertFalse(t['amp'])
-        self.assertTrue(t['compile'])
-        self.assertEqual(t['grad_diag_interval'], 0)
-        self.assertFalse(t['debug_logging'])
-        self.assertNotIn('log_every', t)
-        self.assertNotIn('log_volumes', t)
-        self.assertNotIn('normalize_for_loss', t)
-        self.assertNotIn('lambda_init', t)
-        self.assertEqual(cfg['data']['root'], '../data')
-        self.assertEqual(cfg['data']['split_manifest'], 'splits/split_manifest.json')
-        self.assertEqual(cfg['data']['acceleration'], 8)
-        self.assertEqual(cfg['data']['calib_lines'], 16)
+def _prepare_trainer(trainer_cfg) -> dict:
+    if isinstance(trainer_cfg, dict):
+        trainer_cfg = {
+            k: v for k, v in trainer_cfg.items() if k not in _LEGACY_TRAINER_LOG_KEYS
+        }
+    t = _merge_section('trainer', trainer_cfg, TRAINER_DEFAULTS)
+    t['epochs'] = _require_int('trainer.epochs', t['epochs'], minimum=1)
+    if not isinstance(t['optimizer'], str) or t['optimizer'].lower() != 'adamw':
+        raise ValueError(f"trainer.optimizer must be 'AdamW', got {t['optimizer']!r}")
+    t['optimizer'] = 'AdamW'
+    if not isinstance(t['scheduler'], str) or t['scheduler'].lower() != 'cosine':
+        raise ValueError(f"trainer.scheduler must be 'cosine' (5% warmup + cosine), got {t['scheduler']!r}")
+    t['scheduler'] = 'cosine'
+    lr = _require_number('trainer.lr', t['lr'], minimum=0.0, strict=True)
+    min_lr = _require_number('trainer.min_lr', t['min_lr'], minimum=0.0)
+    if min_lr > lr:
+        raise ValueError(f'trainer.min_lr ({min_lr}) must be <= trainer.lr ({lr})')
+    _require_number('trainer.weight_decay', t['weight_decay'], minimum=0.0)
+    warmup = _require_number('trainer.warmup_fraction', t['warmup_fraction'], minimum=0.0)
+    if warmup >= 1.0:
+        raise ValueError(f'trainer.warmup_fraction must be in [0, 1), got {warmup}')
+    _require_number('trainer.grad_clip', t['grad_clip'], minimum=0.0, strict=True)
+    _require_number('trainer.l1_weight', t['l1_weight'], minimum=0.0)
+    _require_number('trainer.ssim_weight', t['ssim_weight'], minimum=0.0)
+    _require_number('trainer.lambda_dc', t['lambda_dc'], minimum=0.0)
+    _require_number('trainer.lambda_grad', t['lambda_grad'], minimum=0.0)
+    _require_int('trainer.seed', t['seed'])
+    if not isinstance(t['device'], str) or not t['device'].strip():
+        raise ValueError(f"trainer.device must be a non-empty string, got {t['device']!r}")
+    if not isinstance(t['output_dir'], str) or not t['output_dir'].strip():
+        raise ValueError(f"trainer.output_dir must be a non-empty string, got {t['output_dir']!r}")
+    t['debug_logging'] = _require_bool('trainer.debug_logging', t['debug_logging'])
+    t['amp'] = _require_bool('trainer.amp', t['amp'])
+    t['compile'] = _require_bool('trainer.compile', t['compile'])
+    t['grad_diag_interval'] = _require_int(
+        'trainer.grad_diag_interval', t['grad_diag_interval'], minimum=0
+    )
+    if t['resume'] is not None and not isinstance(t['resume'], str):
+        raise ValueError('trainer.resume must be a path string or null')
+    return t
 
-    def test_override_parsing_and_invalid_config_errors(self):
-        self.assertEqual(parse_override_value('1e-3'), 0.001)
-        self.assertEqual(parse_override_value('false'), False)
-        cfg = load_config(CONFIG_FILE, [
-            'trainer.lr=1e-4', 'model.use_chm=false',
-            'model.image_representation=magnitude', 'model.input_channels=1', 'model.output_channels=1',
-        ])
-        self.assertAlmostEqual(cfg['trainer']['lr'], 1e-4)
-        self.assertFalse(cfg['model']['use_chm'])
-        self.assertEqual(cfg['model']['image_representation'], 'magnitude')
-        # Legacy logging keys are ignored so old checkpoints/configs still validate.
-        legacy_cfg = load_config(CONFIG_FILE, ['trainer.log_every=2', 'trainer.log_volumes=true'])
-        self.assertNotIn('log_every', legacy_cfg['trainer'])
-        self.assertNotIn('log_volumes', legacy_cfg['trainer'])
-        bad_overrides = [
-            ['model.old_key=1'],
-            ['model.lambda_init=0.1'],
-            ['trainer.normalize_for_loss=true'],
-            ['data.unknown=1'],
-            ['model.image_representation=complex_ri', 'model.input_channels=1'],
-            ['model.image_representation=complex_ri', 'model.output_channels=1'],
-            ['model.image_representation=magnitude', 'model.input_channels=2'],
-            ['model.image_representation=magnitude', 'model.output_channels=2'],
-            ['model.image_representation=unknown'],
-            ['model.encoder_channels=[16,32,64]', 'model.num_pool_layers=3'],
-            ['model.normalization=batchnorm'],
-            ['model.activation=relu'],
-            ['model.similarity_type=dot'],
-            ['model.selection_mode=topk'],
-            ['model.similarity_threshold=1.5'],
-            ['model.relative_margin=-0.1'],
-            ['model.max_candidates=0'],
-            ['model.max_candidates=26'],
-            ['model.temperature=0'],
-            ['model.confidence_temperature=0'],
-            ['model.chm_cascade_indices=[0,10]'],
-            ['model.chm_cascade_indices=[0,0]'],
-            ['model.threshold_warmup_start_ratio=0.3', 'model.threshold_warmup_end_ratio=0.2'],
-            ['model.threshold_warmup_start_ratio=0.6', 'model.threshold_warmup_end_ratio=0.6'],
-            ['model.patch_chunk_size=0'],
-            ['model.cg_iterations=6'],
-            ['model.cg_iterations=-1'],
-            ['model.fft_norm=backward'],
-            ['model.sampling_type=random'],
-            ['model.search_window=4'],
-            ['model.topk=26'],
-            ['model.patch_size=0'],
-            ['model.use_chm=true', 'model.history_length=0'],
-            ['trainer.optimizer=SGD'],
-            ['trainer.scheduler=linear'],
-            ['trainer.lambda_dc=-0.1'],
-            ['trainer.lambda_grad=-0.1'],
-            ['trainer.min_lr=0.1'],
-            ['trainer.warmup_fraction=1.0'],
-            ['trainer.grad_clip=0'],
-            ['trainer.amp=maybe'],
-            ['trainer.debug_logging=maybe'],
-            ['trainer.grad_diag_interval=-1'],
-            ['data.val_fraction=0.3'],
-            ['data.train_fraction=0.7'],
-            ['top.unknown=1'],
-        ]
-        for overrides in bad_overrides:
-            with self.subTest(overrides=overrides):
-                with self.assertRaises(ValueError):
-                    load_config(CONFIG_FILE, overrides)
-        with self.assertRaises(ValueError):
-            StreamingCHM(image_representation='complex_ri', input_channels=1, output_channels=1)
-        with self.assertRaises(ValueError):
-            StreamingCHM(image_representation='magnitude', input_channels=2, output_channels=2)
-        with self.assertRaises(ValueError):
-            StreamingCHM(cg_iterations=6)
-        with self.assertRaises(ValueError):
-            StreamingCHM(fft_norm='backward')
-        with self.assertRaises(ValueError):
-            StreamingCHM(use_chm=True, history_length=0)
-        with self.assertRaises(ValueError):
-            StreamingCHM(patch_size=0)
-        with self.assertRaises(ValueError):
-            StreamingCHM(topk=0)
-        with self.assertRaises(ValueError):
-            StreamingCHM(encoder_channels=[16, 32, 64], num_pool_layers=3,
-                         input_channels=2, output_channels=2)
-        with self.assertRaises(ValueError):
-            StreamingCHM(chm_cascade_indices=[0, 5], num_cascades=2)
-        with self.assertRaises(ValueError):
-            StreamingCHM(normalization='batchnorm')
-        with self.assertRaises(ValueError):
-            StreamingCHM(activation='relu')
+def validate_config(cfg: dict) -> dict:
+    """Strictly validate a full config and return a normalized copy with defaults."""
+    if not isinstance(cfg, dict):
+        raise ValueError('Config must be a mapping')
+    unknown_top = sorted(set(cfg) - {'data', 'model', 'trainer'})
+    if unknown_top:
+        raise ValueError(f'Unknown top-level config section(s): {unknown_top}')
+    return {
+        'data': _prepare_data(cfg.get('data')),
+        'model': _prepare_model(cfg.get('model')),
+        'trainer': _prepare_trainer(cfg.get('trainer')),
+    }
 
-    def test_legacy_checkpoint_is_rejected_with_clear_error(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            legacy = Path(tmp) / 'legacy.pt'
-            torch.save({'model': {}, 'config': {'model': {}}, 'epoch': 5}, legacy)
-            with self.assertRaises(ValueError) as ctx:
-                load_checkpoint(legacy)
-            self.assertIn('Incompatible checkpoint', str(ctx.exception))
-            self.assertIn('Legacy', str(ctx.exception))
-            missing = Path(tmp) / 'missing.pt'
-            torch.save({'format': CHECKPOINT_FORMAT, 'model': {}, 'config': {}}, missing)
-            with self.assertRaises(ValueError):
-                load_checkpoint(missing)
-            no_resume_fields = Path(tmp) / 'no_resume.pt'
-            torch.save({
-                'format': CHECKPOINT_FORMAT, 'model': {}, 'config': {}, 'epoch': 1, 'global_step': 1,
-            }, no_resume_fields)
-            self.assertIsInstance(load_checkpoint(no_resume_fields), dict)
-            with self.assertRaises(ValueError):
-                load_checkpoint(no_resume_fields, require_resume=True)
 
-    def test_five_entrypoint_argparse(self):
-        import check_streaming_chm
-        import evaluate_streaming_chm
-        import infer_streaming_chm
-        import prepare_streaming_chm
-        import train_streaming_chm
+def load_config(path: str | Path = DEFAULT_CONFIG, overrides: list[str] | None = None) -> dict:
+    with open(path, 'r', encoding='utf-8') as f:
+        cfg = yaml.safe_load(f)
+    if not isinstance(cfg, dict):
+        raise ValueError(f'Config {path} must be a mapping')
+    for item in overrides or []:
+        if '=' not in item:
+            raise ValueError(f'Override must be key=value, got {item!r}')
+        key, raw = item.split('=', 1)
+        set_nested(cfg, key.strip(), parse_override_value(raw))
+    return validate_config(cfg)
 
-        a = prepare_streaming_chm.build_parser().parse_args(['--config', 'configs/streaming_chm.yaml'])
-        self.assertTrue(str(a.config).endswith('streaming_chm.yaml'))
-        a = check_streaming_chm.build_parser().parse_args(['--config', 'configs/streaming_chm.yaml', '--device', 'cuda'])
-        self.assertEqual(a.device, 'cuda')
-        a = train_streaming_chm.build_parser().parse_args(['--config', 'configs/streaming_chm.yaml', '--device', 'cuda'])
-        self.assertEqual(a.device, 'cuda')
-        a = train_streaming_chm.build_parser().parse_args([
-            '--device', 'cuda', '--set', 'model.use_chm=false', '--output-dir', 'runs/no_chm',
-        ])
-        self.assertEqual(a.overrides, ['model.use_chm=false'])
-        self.assertEqual(a.output_dir, 'runs/no_chm')
-        a = train_streaming_chm.build_parser().parse_args(['--resume', 'runs/streaming_chm/checkpoints/last.pt'])
-        self.assertEqual(a.resume, 'runs/streaming_chm/checkpoints/last.pt')
-        a = evaluate_streaming_chm.build_parser().parse_args([
-            '--checkpoint', 'runs/streaming_chm/checkpoints/best_psnr.pt', '--split', 'test',
-            '--device', 'cuda', '--output', 'runs/streaming_chm/test_metrics.json',
-        ])
-        self.assertEqual(a.split, 'test')
-        a = infer_streaming_chm.build_parser().parse_args([
-            '--checkpoint', 'runs/streaming_chm/checkpoints/best_psnr.pt', '--split', 'test',
-            '--device', 'cuda', '--save-preds', 'runs/streaming_chm/infer_preds',
-            '--output', 'runs/streaming_chm/infer_metrics.json',
-        ])
-        self.assertEqual(a.save_preds, 'runs/streaming_chm/infer_preds')
 
-    def test_yaml_defaults_exactly_match_python_defaults(self):
-        raw = yaml.safe_load(CONFIG_FILE.read_text(encoding='utf-8'))
-        self.assertEqual(set(raw.keys()), {'data', 'model', 'trainer'})
-        self.assertEqual(raw['data'], DATA_DEFAULTS)
-        self.assertEqual(raw['model'], MODEL_DEFAULTS)
-        self.assertEqual(raw['trainer'], TRAINER_DEFAULTS)
-        self.assertEqual(load_config(CONFIG_FILE), validate_config({}))
-        # Explicitly lock the key defaults.
-        self.assertEqual(raw['model']['cg_iterations'], 5)
-        self.assertEqual(raw['model']['patch_size'], 3)
-        self.assertEqual(raw['model']['topk'], 3)
-        self.assertEqual(raw['model']['image_representation'], 'complex_ri')
-        self.assertEqual(raw['model']['encoder_channels'], [16, 32, 64])
-        self.assertEqual(raw['model']['num_pool_layers'], 2)
-        self.assertEqual(raw['model']['input_channels'], 2)
-        self.assertEqual(raw['model']['output_channels'], 2)
-        self.assertAlmostEqual(raw['trainer']['lr'], 3e-4)
-        self.assertAlmostEqual(raw['trainer']['weight_decay'], 1e-4)
-        self.assertAlmostEqual(raw['trainer']['lambda_dc'], 1.0)
-        self.assertAlmostEqual(raw['trainer']['lambda_grad'], 0.0)
-        self.assertEqual(raw['data']['calib_lines'], 16)
-        self.assertEqual(raw['data']['acceleration'], 8)
-        self.assertEqual(raw['data']['sampling_mode'], 'gro_acs')
-        self.assertEqual(raw['data']['acs_lines'], 16)
+def resolve_path(path: str | Path) -> Path:
+    p = Path(path)
+    if not p.is_absolute():
+        p = (REPO_ROOT / p).resolve()
+    return p
 
-    def test_acs_sampling_config_validation_and_cli_override(self):
-        cfg = load_config(CONFIG_FILE, ['data.sampling_mode=gro', 'data.acs_lines=8'])
-        self.assertEqual(cfg['data']['sampling_mode'], 'gro')
-        self.assertEqual(cfg['data']['acs_lines'], 8)
-        with self.assertRaisesRegex(ValueError, 'calib_lines must be <= data.acs_lines'):
-            validate_config({'data': {'sampling_mode': 'gro_acs', 'acs_lines': 8, 'calib_lines': 16}})
 
-    def test_five_entrypoint_main_maps_cli_to_config_and_kwargs(self):
-        import check_streaming_chm
-        import evaluate_streaming_chm
-        import infer_streaming_chm
-        import prepare_streaming_chm
-        import train_streaming_chm
+def resolve_data_root(cfg: dict) -> Path:
+    return resolve_path(cfg['data']['root'])
 
-        captured = {}
 
-        def fake_prepare(cfg, **kwargs):
-            captured['prepare'] = (cfg, kwargs)
-            return 0
+def select_device(requested: str | None) -> torch.device:
+    if requested in ('auto', None):
+        return torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    dev = torch.device(requested)
+    if dev.type == 'cuda' and not torch.cuda.is_available():
+        print('[warn] CUDA requested but unavailable; falling back to CPU', flush=True)
+        return torch.device('cpu')
+    return dev
 
-        def fake_check(cfg, file=None):
-            captured['check'] = (cfg, file)
-            return 0
 
-        def fake_train(cfg):
-            captured['train'] = cfg
-            return 0
+def set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed % (2 ** 32 - 1))
+    torch.manual_seed(seed)
 
-        def fake_eval(cfg, **kwargs):
-            captured.setdefault('eval_calls', []).append((cfg, kwargs))
-            return 0
 
-        with mock.patch.object(prepare_streaming_chm, 'run_prepare', fake_prepare), \
-                mock.patch.object(check_streaming_chm, 'run_check', fake_check), \
-                mock.patch.object(train_streaming_chm, 'run_train', fake_train), \
-                mock.patch.object(evaluate_streaming_chm, 'run_evaluate', fake_eval), \
-                mock.patch.object(infer_streaming_chm, 'run_evaluate', fake_eval):
-            self.assertEqual(prepare_streaming_chm.main([
-                '--config', str(CONFIG_FILE), '--data-root', 'custom_root',
-                '--set', 'data.calib_lines=16', '--manifest', 'splits/custom.json', '--no-input-check',
-            ]), 0)
-            cfg_p, kw_p = captured['prepare']
-            self.assertEqual(cfg_p['data']['root'], 'custom_root')
-            self.assertEqual(cfg_p['data']['calib_lines'], 16)
-            self.assertEqual(kw_p['manifest'], 'splits/custom.json')
-            self.assertFalse(kw_p['force'])
-            self.assertTrue(kw_p['no_input_check'])
+def model_kwargs(model_cfg: dict) -> dict:
+    m = _prepare_model(model_cfg)
+    sig = inspect.signature(StreamingCHM.__init__)
+    kwargs = {k: v for k, v in m.items() if k in sig.parameters and k != 'self'}
+    return kwargs
 
-            self.assertEqual(check_streaming_chm.main([
-                '--config', str(CONFIG_FILE), '--device', 'cpu', '--file', 'some.h5',
-            ]), 0)
-            cfg_c, file_c = captured['check']
-            self.assertEqual(cfg_c['trainer']['device'], 'cpu')
-            self.assertEqual(file_c, 'some.h5')
 
-            self.assertEqual(train_streaming_chm.main([
-                '--config', str(CONFIG_FILE), '--device', 'cpu', '--set', 'model.use_chm=false',
-                '--output-dir', 'runs/no_chm_cli', '--epochs', '3', '--lr', '1e-4',
-                '--lambda-dc', '0.05', '--resume', 'ckpt_last.pt',
-            ]), 0)
-            cfg_t = captured['train']
-            self.assertEqual(cfg_t['trainer']['device'], 'cpu')
-            self.assertFalse(cfg_t['model']['use_chm'])
-            self.assertEqual(cfg_t['trainer']['output_dir'], 'runs/no_chm_cli')
-            self.assertEqual(cfg_t['trainer']['epochs'], 3)
-            self.assertAlmostEqual(cfg_t['trainer']['lr'], 1e-4)
-            self.assertAlmostEqual(cfg_t['trainer']['lambda_dc'], 0.05)
-            self.assertEqual(cfg_t['trainer']['resume'], 'ckpt_last.pt')
+def build_model(cfg: dict) -> StreamingCHM:
+    return StreamingCHM(**model_kwargs(cfg['model']))
 
-            self.assertEqual(evaluate_streaming_chm.main([
-                '--config', str(CONFIG_FILE), '--checkpoint', 'best_psnr.pt', '--split', 'test',
-                '--device', 'cpu', '--data-root', 'eval_root', '--max-volumes', '2', '--output', 'ev.json',
-            ]), 0)
-            cfg_e, kw_e = captured['eval_calls'][-1]
-            self.assertEqual(kw_e['checkpoint'], 'best_psnr.pt')
-            self.assertEqual(kw_e['split'], 'test')
-            self.assertEqual(kw_e['max_volumes'], 2)
-            self.assertEqual(kw_e['output'], 'ev.json')
-            self.assertEqual(cfg_e['trainer']['device'], 'cpu')
-            self.assertEqual(cfg_e['data']['root'], 'eval_root')
 
-            self.assertEqual(infer_streaming_chm.main([
-                '--checkpoint', 'best_psnr.pt', '--split', 'val', '--device', 'cpu',
-                '--save-preds', 'pred_dir', '--output', 'inf.json',
-            ]), 0)
-            cfg_i, kw_i = captured['eval_calls'][-1]
-            self.assertEqual(kw_i['checkpoint'], 'best_psnr.pt')
-            self.assertEqual(kw_i['save_preds'], 'pred_dir')
-            self.assertEqual(kw_i['output'], 'inf.json')
-            self.assertEqual(cfg_i['trainer']['device'], 'cpu')
+def resolve_split(cfg: dict) -> dict[str, list[Path]]:
+    """Resolve train/val/test volume paths from explicit lists, manifest, or hash split."""
+    data_cfg = cfg['data']
+    data_root = resolve_data_root(cfg)
+    files = discover_h5_files(data_root)
 
+    def explicit(key: str):
+        return [str(resolve_path(f)) for f in data_cfg[key]] if data_cfg.get(key) else None
+
+    has_explicit = any(explicit(key) for key in ('train_files', 'val_files', 'test_files'))
+    if has_explicit:
+        return split_volume_files(
+            files,
+            val_fraction=float(data_cfg.get('val_fraction', 0.1)),
+            test_fraction=float(data_cfg.get('test_fraction', 0.1)),
+            seed=int(cfg.get('trainer', {}).get('seed', 42)),
+            train_files=explicit('train_files'),
+            val_files=explicit('val_files'),
+            test_files=explicit('test_files'),
+        )
+
+    manifest_cfg = data_cfg.get('split_manifest')
+    if manifest_cfg:
+        manifest_path = resolve_path(manifest_cfg)
+        if not manifest_path.is_file():
+            raise FileNotFoundError(
+                f'Split manifest not found: {manifest_path}. Run `python prepare_streaming_chm.py` first.'
+            )
+        return load_split_manifest(manifest_path, data_root)
+
+    return split_volume_files(
+        files,
+        val_fraction=float(data_cfg.get('val_fraction', 0.1)),
+        test_fraction=float(data_cfg.get('test_fraction', 0.1)),
+        seed=int(cfg.get('trainer', {}).get('seed', 42)),
+    )
+
+
+def load_checkpoint(path: str | Path, require_resume: bool = False) -> dict:
+    """Load a new-format checkpoint; legacy/incompatible checkpoints raise clearly."""
+    ckpt_path = resolve_path(path)
+    if not ckpt_path.is_file():
+        raise FileNotFoundError(f'Checkpoint not found: {ckpt_path}')
+    try:
+        obj = torch.load(ckpt_path, map_location='cpu')
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f'Failed to load checkpoint {ckpt_path}: {exc}') from exc
+    if not isinstance(obj, dict) or obj.get('format') != CHECKPOINT_FORMAT:
+        found = obj.get('format') if isinstance(obj, dict) else None
+        raise ValueError(
+            f'Incompatible checkpoint {ckpt_path}: expected format {CHECKPOINT_FORMAT!r}, got {found!r}. '
+            'Legacy V1/V2/old-architecture checkpoints (old single-channel U-Net, learnable lambda/rho, '
+            'old global FHR, old exp02/exp03 runs) are not supported; retrain or evaluate with a new '
+            'streaming_chm_v3 checkpoint.'
+        )
+    required = ['model', 'config', 'epoch', 'global_step']
+    if require_resume:
+        required += ['optimizer', 'scheduler', 'rng_state', 'best_metrics']
+    missing = [key for key in required if key not in obj]
+    if missing:
+        raise ValueError(f'Incompatible checkpoint {ckpt_path}: missing field(s) {missing}')
+    return obj

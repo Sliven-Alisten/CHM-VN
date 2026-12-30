@@ -387,7 +387,7 @@ def run_evaluate(
         },
         'data': {
             'acceleration': int(cfg['data'].get('acceleration', 8)),
-            'sampling_type': cfg['model']['sampling_type'],
+            'sampling_type': cfg['data'].get('sampling_mode', 'gro_acs'),
             'mask_seed': int(cfg['data'].get('mask_seed', 42)),
             'calib_lines': cfg['data'].get('calib_lines', 16),
             'note': 'Z slices used as ordered proxy sequence for these example volumes',

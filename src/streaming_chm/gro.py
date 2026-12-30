@@ -15,6 +15,7 @@ resonance imaging (MRI)", US Patent App. 16/984,351 (2021).
 from __future__ import annotations
 
 import contextlib
+import warnings
 from math import ceil, floor, sqrt
 from typing import Sequence
 
@@ -117,6 +118,120 @@ def GRO(param: GROParam, offset: float = 0, return_indices: bool = False):
     if return_indices:
         return PEInd, FRInd, samp
     return samp
+
+
+def _validate_sampling_budget(width: int, acceleration: int, acs_lines: int) -> tuple[int, int]:
+    for name, value in (('width', width), ('acceleration', acceleration), ('acs_lines', acs_lines)):
+        if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+            raise ValueError(f'{name} must be a positive integer, got {value!r}')
+        if int(value) <= 0:
+            raise ValueError(f'{name} must be a positive integer, got {value!r}')
+    width, acceleration, acs_lines = int(width), int(acceleration), int(acs_lines)
+    if acs_lines > width:
+        raise ValueError(f'acs_lines={acs_lines} exceeds width={width}')
+    num_samples = round(width / acceleration)
+    if num_samples <= 0:
+        raise ValueError(
+            f'round(width / acceleration) must be positive; width={width}, acceleration={acceleration}, '
+            f'num_samples={num_samples}'
+        )
+    if num_samples > width:
+        raise ValueError(
+            f'num_samples={num_samples} exceeds width={width}; acceleration={acceleration}'
+        )
+    if acs_lines > num_samples:
+        raise ValueError(
+            f'ACS exceeds the sampling budget: width={width}, acceleration={acceleration}, '
+            f'num_samples={num_samples}, acs_lines={acs_lines}'
+        )
+    return num_samples, num_samples - acs_lines
+
+
+def _balanced_outer_subset(candidates: np.ndarray, width: int, start: int, end: int, count: int) -> np.ndarray:
+    """Choose a balanced, deterministic subset and fill candidate shortages evenly."""
+    if count == 0:
+        return np.empty((0,), dtype=np.int64)
+    outer = np.concatenate((np.arange(0, start), np.arange(end, width))).astype(np.int64)
+    pool = np.unique(np.asarray(candidates, dtype=np.int64))
+    pool = pool[(pool >= 0) & (pool < width) & ((pool < start) | (pool >= end))]
+    selected: list[int] = []
+    if pool.size >= count:
+        indices = np.rint(np.linspace(0, pool.size - 1, count)).astype(np.int64)
+        selected = [int(v) for v in pool[indices]]
+    else:
+        selected = [int(v) for v in pool]
+        available = np.setdiff1d(outer, pool, assume_unique=True)
+        while len(selected) < count:
+            if not selected:
+                pick = int(available[len(available) // 2])
+            else:
+                distances = np.min(np.abs(available[:, None] - np.asarray(selected)[None, :]), axis=1)
+                pick = int(available[int(np.argmax(distances))])
+            selected.append(pick)
+            available = available[available != pick]
+    if len(selected) != count or len(set(selected)) != count:
+        raise RuntimeError(
+            f'Could not select exactly {count} distinct outer lines from width={width}, '
+            f'ACS=[{start}, {end}), candidate_count={pool.size}'
+        )
+    return np.asarray(sorted(selected), dtype=np.int64)
+
+
+def generate_gro_acs_mask(
+        num_frames: int,
+        width: int,
+        acceleration: int = 8,
+        acs_lines: int = 16,
+        seed: int | None = None,
+        augment: bool = False,
+) -> np.ndarray:
+    """Generate fixed full ACS plus balanced outer GRO lines as a binary [T,W] mask.
+
+    GRO is used to produce an overcomplete outer candidate pool. Candidates inside
+    the fixed ACS are removed; sorted candidate quantiles are selected to avoid a
+    one-sided prefix bias. A farthest-point fill handles candidate shortages while
+    preserving exact line count. Seed/augment only controls GRO's existing scalar
+    offset, and GRO's golden-ratio frame offsets keep outer lines temporally dynamic.
+    """
+    if isinstance(num_frames, bool) or not isinstance(num_frames, (int, np.integer)) or int(num_frames) <= 0:
+        raise ValueError(f'num_frames must be a positive integer, got {num_frames!r}')
+    num_frames = int(num_frames)
+    num_samples, num_outer = _validate_sampling_budget(width, acceleration, acs_lines)
+    width, acs_lines = int(width), int(acs_lines)
+    start = (width - acs_lines) // 2
+    end = start + acs_lines
+    if num_outer == 0:
+        warnings.warn(
+            f'ACS consumes the full sampling budget: width={width}, acceleration={acceleration}, '
+            f'num_samples={num_samples}, acs_lines={acs_lines}; outer GRO lines=0',
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
+    # Overcomplete candidate generation gives GRO's variable-density pattern room
+    # outside the ACS while the final mask still obeys the exact configured budget.
+    candidate_n = min(width, max(num_samples, acs_lines + 2 * num_outer))
+    offset = 0.0
+    if augment and seed is not None:
+        offset = float(np.random.RandomState(int(seed)).random_sample())
+    raw = GRO(GROParam(PE=width, FR=num_frames, n=candidate_n, E=1), offset=offset)
+    candidate_mask = np.asarray(raw[:, :, 0].T > 0, dtype=bool)
+
+    result = np.zeros((num_frames, width), dtype=np.uint8)
+    result[:, start:end] = 1
+    for frame in range(num_frames):
+        candidates = np.flatnonzero(candidate_mask[frame])
+        outer = _balanced_outer_subset(candidates, width, start, end, num_outer)
+        result[frame, outer] = 1
+    expected = np.full(num_frames, num_samples, dtype=np.int64)
+    if result.shape != (num_frames, width) or not np.isin(result, (0, 1)).all():
+        raise RuntimeError('ACS-GRO produced an invalid shape or non-binary mask')
+    if not np.all(result[:, start:end] == 1) or not np.array_equal(result.sum(axis=-1), expected):
+        raise RuntimeError(
+            f'ACS-GRO invariant failed: width={width}, acceleration={acceleration}, '
+            f'acs_lines={acs_lines}, expected_lines={num_samples}, got={result.sum(axis=-1).tolist()}'
+        )
+    return result
 
 
 @contextlib.contextmanager

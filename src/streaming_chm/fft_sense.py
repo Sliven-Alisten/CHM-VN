@@ -121,7 +121,13 @@ def _gaussian_blur_complex(x: torch.Tensor, sigma: float) -> torch.Tensor:
     return out.reshape(*leading, c, h, w)
 
 
-def acs_sampling_coverage(mask: torch.Tensor, calib_lines: int | None = 16) -> dict:
+def acs_sampling_coverage(
+        mask: torch.Tensor,
+        calib_lines: int | None = 16,
+        sampling_mode: str = 'gro_acs',
+        configured_acceleration: int | None = 8,
+        acs_lines: int = 16,
+) -> dict:
     """Per-frame central ACS coverage and actual acceleration (never adds lines).
 
     A phase-encode line (column along W) counts as sampled when it is sampled at
@@ -152,14 +158,34 @@ def acs_sampling_coverage(mask: torch.Tensor, calib_lines: int | None = 16) -> d
             raise ValueError(f'calib_lines must be positive or None, got {calib_lines!r}')
         calib = min(int(calib_lines), width)
         start = (width - calib) // 2
-    end = start + calib
-    coverage = sampled_line[:, start:end].mean(dim=-1)
+    calib_end = start + calib
+    coverage = sampled_line[:, start:calib_end].mean(dim=-1)
+    if isinstance(acs_lines, bool) or not isinstance(acs_lines, int) or acs_lines <= 0 or acs_lines > width:
+        raise ValueError(f'acs_lines must be an integer in [1, {width}], got {acs_lines!r}')
+    acs_start = (width - int(acs_lines)) // 2
+    acs_end = acs_start + int(acs_lines)
+    acs_sampled = sampled_line[:, acs_start:acs_end].sum(dim=-1)
+    acs_coverage = acs_sampled / float(acs_lines)
     actual_acc = width / lines_per_frame.clamp_min(1.0)
     total_lines = int(width * num_frames)
     sampled_lines = int(lines_per_frame.sum())
     return {
+        'sampling_mode': str(sampling_mode),
+        'configured_acceleration': (
+            None if configured_acceleration is None else int(configured_acceleration)
+        ),
+        'actual_acceleration': float(width / lines_per_frame.float().mean().clamp_min(1.0)),
+        'acs_lines': int(acs_lines),
+        'acs_window': [int(acs_start), int(acs_end)],
+        'acs_coverage_per_frame': [float(v) for v in acs_coverage],
+        'acs_coverage_mean': float(acs_coverage.mean()),
+        'total_sampled_lines_per_frame': [int(v) for v in lines_per_frame],
+        'acs_sampled_lines_per_frame': [int(v) for v in acs_sampled],
+        'outer_sampled_lines_per_frame': [
+            int(lines_per_frame[i] - acs_sampled[i]) for i in range(num_frames)
+        ],
+        'calib_window': [int(start), int(calib_end)],
         'calib_lines_configured': None if calib_lines is None else int(calib_lines),
-        'acs_window': [int(start), int(end)],
         'acs_window_fraction_of_width': float(calib / width),
         'coverage_per_frame': [float(v) for v in coverage],
         'coverage_mean': float(coverage.mean()),
@@ -167,7 +193,7 @@ def acs_sampling_coverage(mask: torch.Tensor, calib_lines: int | None = 16) -> d
         'coverage_max': float(coverage.max()),
         'complete_frames': int((coverage >= 1.0 - 1e-6).sum()),
         'total_frames': int(num_frames),
-        'acs_complete': bool((coverage >= 1.0 - 1e-6).all()),
+        'acs_complete': bool((acs_coverage >= 1.0 - 1e-6).all()),
         'measured_lines_per_frame': [int(v) for v in lines_per_frame],
         'measured_lines_per_frame_mean': float(lines_per_frame.mean()),
         'total_lines': total_lines,
@@ -187,6 +213,9 @@ def estimate_sens_from_kspace(
         smooth_sigma: float = 2.0,
         eps: float = 1e-6,
         verbose: bool = False,
+        sampling_mode: str = 'gro_acs',
+        acs_lines: int = 16,
+        configured_acceleration: int | None = 8,
 ) -> torch.Tensor:
     """Estimate coil sensitivities from the current frame's undersampled measurement.
 
@@ -196,9 +225,9 @@ def estimate_sens_from_kspace(
     transformed to a low-resolution coil image, smoothed with `_gaussian_blur_complex`
     (`smooth_sigma`, default 2.0) and then RSS-normalized across coils.
 
-    Note: GRO does not guarantee full sampling of the central `calib_lines` lines;
-    actual per-frame ACS coverage is computed from `mask` and reported (printed when
-    `verbose=True`) without adding any sampling lines. Complex smoothing blurs real
+    In `gro_acs` mode the mask includes a fully measured central ACS. In legacy `gro`
+    mode actual coverage is computed from `mask` and reported without adding lines.
+    Complex smoothing blurs real
     and imaginary parts independently (can attenuate signal where coil phase varies
     steeply); RSS re-normalization is always applied after smoothing with denominator
     `max(rss, eps * rss_max)` (zero-safe, scale-equivariant, unit RSS on signal pixels).
@@ -226,13 +255,19 @@ def estimate_sens_from_kspace(
     mask_bin = (mask > 0).to(device=y_meas.device, dtype=y_meas.real.dtype)
     cov_calib = calib_lines if (calib_lines is None or calib_lines > 0) else None
     if verbose:
-        acs_stats = acs_sampling_coverage(mask_bin, calib_lines=cov_calib)
+        acs_stats = acs_sampling_coverage(
+            mask_bin, calib_lines=cov_calib, sampling_mode=sampling_mode,
+            configured_acceleration=configured_acceleration, acs_lines=acs_lines,
+        )
         r_tot = acs_stats['actual_acceleration_total_over_sampled']
         r_str = f'{r_tot:.4f}' if r_tot is not None else 'n/a'
         cov_list = [round(v, 4) for v in acs_stats['coverage_per_frame']]
         print(
-            f"[acs_coverage][estimate_sens_from_kspace] calib_lines={calib_lines} "
-            f"window={acs_stats['acs_window']} coverage_per_frame={cov_list} "
+            f"[acs_coverage][estimate_sens_from_kspace] sampling_mode={sampling_mode} "
+            f"calib_lines={calib_lines} acs_lines={acs_lines} "
+            f"acs_window={acs_stats['acs_window']} "
+            f"acs_coverage_per_frame={acs_stats['acs_coverage_per_frame']} "
+            f"calib_coverage_per_frame={cov_list} "
             f"mean={acs_stats['coverage_mean']:.4f} min={acs_stats['coverage_min']:.4f} "
             f"max={acs_stats['coverage_max']:.4f} complete_frames={acs_stats['complete_frames']}/"
             f"{acs_stats['total_frames']} acs_complete={acs_stats['acs_complete']} "

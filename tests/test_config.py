@@ -56,7 +56,7 @@ class TestConfigAndParser(unittest.TestCase):
         self.assertAlmostEqual(m['threshold_warmup_start_threshold'], 0.0)
         self.assertEqual(m['patch_chunk_size'], 1024)
         self.assertEqual(m['fft_norm'], 'ortho')
-        self.assertEqual(m['sampling_type'], 'gro')
+        self.assertEqual(m['sampling_type'], 'gro_acs')
         for key in ('lambda_init', 'lambda_eps', 'chm_position', 'share_chm_across_cascades',
                     'chm_heads', 'share_encoder', 'use_state_align', 'use_fhr'):
             self.assertNotIn(key, m)
@@ -250,6 +250,15 @@ class TestConfigAndParser(unittest.TestCase):
         self.assertAlmostEqual(raw['trainer']['lambda_grad'], 0.0)
         self.assertEqual(raw['data']['calib_lines'], 16)
         self.assertEqual(raw['data']['acceleration'], 8)
+        self.assertEqual(raw['data']['sampling_mode'], 'gro_acs')
+        self.assertEqual(raw['data']['acs_lines'], 16)
+
+    def test_acs_sampling_config_validation_and_cli_override(self):
+        cfg = load_config(CONFIG_FILE, ['data.sampling_mode=gro', 'data.acs_lines=8'])
+        self.assertEqual(cfg['data']['sampling_mode'], 'gro')
+        self.assertEqual(cfg['data']['acs_lines'], 8)
+        with self.assertRaisesRegex(ValueError, 'calib_lines must be <= data.acs_lines'):
+            validate_config({'data': {'sampling_mode': 'gro_acs', 'acs_lines': 8, 'calib_lines': 16}})
 
     def test_five_entrypoint_main_maps_cli_to_config_and_kwargs(self):
         import check_streaming_chm
