@@ -124,7 +124,6 @@ def _gaussian_blur_complex(x: torch.Tensor, sigma: float) -> torch.Tensor:
 def acs_sampling_coverage(
         mask: torch.Tensor,
         calib_lines: int | None = 16,
-        sampling_mode: str = 'gro_acs',
         configured_acceleration: int | None = 8,
         acs_lines: int = 16,
 ) -> dict:
@@ -170,7 +169,6 @@ def acs_sampling_coverage(
     total_lines = int(width * num_frames)
     sampled_lines = int(lines_per_frame.sum())
     return {
-        'sampling_mode': str(sampling_mode),
         'configured_acceleration': (
             None if configured_acceleration is None else int(configured_acceleration)
         ),
@@ -213,7 +211,6 @@ def estimate_sens_from_kspace(
         smooth_sigma: float = 2.0,
         eps: float = 1e-6,
         verbose: bool = False,
-        sampling_mode: str = 'gro_acs',
         acs_lines: int = 16,
         configured_acceleration: int | None = 8,
 ) -> torch.Tensor:
@@ -225,8 +222,8 @@ def estimate_sens_from_kspace(
     transformed to a low-resolution coil image, smoothed with `_gaussian_blur_complex`
     (`smooth_sigma`, default 2.0) and then RSS-normalized across coils.
 
-    In `gro_acs` mode the mask includes a fully measured central ACS. In legacy `gro`
-    mode actual coverage is computed from `mask` and reported without adding lines.
+    The mask includes a fully measured central ACS; coverage is reported from the
+    actual binary mask without adding lines.
     Complex smoothing blurs real
     and imaginary parts independently (can attenuate signal where coil phase varies
     steeply); RSS re-normalization is always applied after smoothing with denominator
@@ -256,15 +253,14 @@ def estimate_sens_from_kspace(
     cov_calib = calib_lines if (calib_lines is None or calib_lines > 0) else None
     if verbose:
         acs_stats = acs_sampling_coverage(
-            mask_bin, calib_lines=cov_calib, sampling_mode=sampling_mode,
+            mask_bin, calib_lines=cov_calib,
             configured_acceleration=configured_acceleration, acs_lines=acs_lines,
         )
         r_tot = acs_stats['actual_acceleration_total_over_sampled']
         r_str = f'{r_tot:.4f}' if r_tot is not None else 'n/a'
         cov_list = [round(v, 4) for v in acs_stats['coverage_per_frame']]
         print(
-            f"[acs_coverage][estimate_sens_from_kspace] sampling_mode={sampling_mode} "
-            f"calib_lines={calib_lines} acs_lines={acs_lines} "
+            f"[acs_coverage][estimate_sens_from_kspace] calib_lines={calib_lines} acs_lines={acs_lines} "
             f"acs_window={acs_stats['acs_window']} "
             f"acs_coverage_per_frame={acs_stats['acs_coverage_per_frame']} "
             f"calib_coverage_per_frame={cov_list} "

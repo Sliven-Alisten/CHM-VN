@@ -281,7 +281,6 @@ def prepare_dataset(
         smooth_sigma: float = 2.0,
         sens_eps: float = 1e-6,
         sample_check: bool = True,
-        sampling_mode: str = 'gro_acs',
         acs_lines: int = 16,
 ) -> dict:
     """Validate volumes, create a deterministic 8:1:1 split manifest and prepare
@@ -319,7 +318,6 @@ def prepare_dataset(
                           'at volume level but cannot guarantee patient-level isolation.',
         })
         report['sampling'] = {
-            'sampling_mode': sampling_mode,
             'acceleration': int(acceleration),
             'acs_lines': int(acs_lines),
             'calib_lines': calib_lines,
@@ -336,12 +334,12 @@ def prepare_dataset(
                 mask_seed = mask_seed_for_volume(int(seed), sample.volume_id, epoch=None)
                 mask = generate_gro_mask(
                     num_frames=t, height=h, width=w, acceleration=acceleration,
-                    sampling_mode=sampling_mode, acs_lines=acs_lines, calib_lines=calib_lines,
+                    acs_lines=acs_lines, calib_lines=calib_lines,
                     seed=mask_seed, device='cpu',
                 )
                 y, sens = prepare_observed_data(
                     sample.kspace, mask, calib_lines=calib_lines, smooth_sigma=smooth_sigma,
-                    sens_eps=sens_eps, sampling_mode=sampling_mode, acs_lines=acs_lines,
+                    sens_eps=sens_eps, acs_lines=acs_lines,
                     acceleration=acceleration,
                 )
                 report['input_check'][split] = {
@@ -400,7 +398,6 @@ def prepare_dataset(
         },
         'input_check': {},
         'sampling': {
-            'sampling_mode': sampling_mode,
             'acceleration': int(acceleration),
             'acs_lines': int(acs_lines),
             'calib_lines': calib_lines,
@@ -415,12 +412,12 @@ def prepare_dataset(
             mask_seed = mask_seed_for_volume(int(seed), sample.volume_id, epoch=None)
             mask = generate_gro_mask(
                 num_frames=t, height=h, width=w, acceleration=acceleration,
-                sampling_mode=sampling_mode, acs_lines=acs_lines, calib_lines=calib_lines,
+                acs_lines=acs_lines, calib_lines=calib_lines,
                 seed=mask_seed, device='cpu',
             )
             y, sens = prepare_observed_data(
                 sample.kspace, mask, calib_lines=calib_lines, smooth_sigma=smooth_sigma,
-                sens_eps=sens_eps, sampling_mode=sampling_mode, acs_lines=acs_lines,
+                sens_eps=sens_eps, acs_lines=acs_lines,
                 acceleration=acceleration,
             )
             report['input_check'][split] = {
@@ -480,43 +477,28 @@ def generate_gro_mask(
         seed: int | None = None,
         augment: bool = False,
         device: str | torch.device = 'cpu',
-        sampling_mode: str = 'gro_acs',
         acs_lines: int = 16,
         calib_lines: int | None = 16,
 ) -> torch.Tensor:
-    """Generate a binary GRO or fixed-ACS GRO mask [T,1,H,W].
+    """Generate a binary fixed-ACS GRO mask [T,1,H,W].
 
-    ``sampling_mode='gro'`` preserves the original local CineVN GROMaskFunc output.
-    Configuration defaults to ``gro_acs``; direct callers may request legacy ``gro``.
-    ACS-GRO fixes the complete central ACS and selects exactly the remaining line
-    budget from a balanced outer GRO candidate set.
+    Fixes the complete central ACS and selects exactly the remaining line budget
+    from a balanced outer GRO candidate set.
 
     Returns:
         Float mask [T, 1, H, W] with values strictly in {0.0, 1.0} (all readout rows
         share the same phase-encode mask). Applying it to kspace [T, C, H, W] yields
         y = M * kData.
     """
-    from .gro import GROMaskFunc, generate_gro_acs_mask
-
-    if sampling_mode == 'gro':
-        mask_func = GROMaskFunc(accelerations=[int(acceleration)])
-        mask_2d = mask_func(num_frames=num_frames, num_cols=width, seed=seed, augment=augment)
-    elif sampling_mode == 'gro_acs':
-        if calib_lines is None or isinstance(calib_lines, bool) or not isinstance(calib_lines, int) or calib_lines <= 0:
-            raise ValueError(
-                f'gro_acs requires positive integer calib_lines, got {calib_lines!r}'
-            )
-        if calib_lines > acs_lines:
-            raise ValueError(
-                f'gro_acs requires calib_lines <= acs_lines, got calib_lines={calib_lines}, '
-                f'acs_lines={acs_lines}'
-            )
-        mask_2d = generate_gro_acs_mask(
-            num_frames=num_frames, width=width, acceleration=acceleration,
-            acs_lines=acs_lines, seed=seed, augment=augment,
-        )
-    else:
-        raise ValueError(f"sampling_mode must be 'gro' or 'gro_acs', got {sampling_mode!r}")
+    if calib_lines is None or isinstance(calib_lines, bool) or not isinstance(calib_lines, int) or calib_lines <= 0:
+        raise ValueError(f'calib_lines must be a positive integer, got {calib_lines!r}')
+    if calib_lines > acs_lines:
+        raise ValueError(f'calib_lines must be <= acs_lines, got {calib_lines}/{acs_lines}')
+    from .gro import generate_gro_acs_mask
+    mask_2d = generate_gro_acs_mask(
+        num_frames=num_frames, width=width, acceleration=acceleration,
+        acs_lines=acs_lines, seed=seed, augment=augment,
+    )
     mask = torch.from_numpy((np.asarray(mask_2d) > 0).astype(np.float32))  # [T, W], strictly {0, 1}
     mask = mask.view(num_frames, 1, 1, width).expand(num_frames, 1, height, width).contiguous()
     return mask.to(device)
@@ -529,7 +511,6 @@ def prepare_observed_data(
         smooth_sigma: float = 2.0,
         sens_eps: float = 1e-6,
         verbose: bool = False,
-        sampling_mode: str = 'gro_acs',
         acs_lines: int = 16,
         acceleration: int = 8,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -552,7 +533,7 @@ def prepare_observed_data(
     y_meas = kspace * mask_bin
     sens = estimate_sens_from_kspace(
         y_meas, mask_bin, calib_lines=calib_lines, smooth_sigma=smooth_sigma, eps=sens_eps,
-        verbose=verbose, sampling_mode=sampling_mode, acs_lines=acs_lines,
+        verbose=verbose, acs_lines=acs_lines,
         configured_acceleration=acceleration,
     )
     return y_meas, sens
@@ -618,7 +599,7 @@ def data_check(path: str | Path) -> dict:
 
 
 def acs_coverage(mask: torch.Tensor, calib_lines: int | None = 16,
-                 sampling_mode: str = 'gro_acs', acs_lines: int = 16,
+                 acs_lines: int = 16,
                  acceleration: int = 8) -> dict:
     """Report actual measured coverage of the central ACS calibration window.
 
@@ -627,7 +608,7 @@ def acs_coverage(mask: torch.Tensor, calib_lines: int | None = 16,
     sampled_lines and actual acceleration total_lines / sampled_lines.
     """
     return acs_sampling_coverage(
-        mask, calib_lines=calib_lines, sampling_mode=sampling_mode,
+        mask, calib_lines=calib_lines,
         acs_lines=acs_lines, configured_acceleration=acceleration,
     )
 

@@ -3,7 +3,6 @@
 Ported from CineVN (https://github.com/marcvornehm/CineVN):
   - src/sampling_patterns/dynamic/gro.py
   - src/sampling_patterns/dynamic/rounding.py
-  - src/cinevn/data/subsample.py (GROMaskFunc only)
 
 Original GRO implementation:
   Copyright (c) 2019 - The Ohio State University.
@@ -14,10 +13,8 @@ resonance imaging (MRI)", US Patent App. 16/984,351 (2021).
 
 from __future__ import annotations
 
-import contextlib
 import warnings
 from math import ceil, floor, sqrt
-from typing import Sequence
 
 import numpy as np
 
@@ -232,66 +229,3 @@ def generate_gro_acs_mask(
             f'acs_lines={acs_lines}, expected_lines={num_samples}, got={result.sum(axis=-1).tolist()}'
         )
     return result
-
-
-@contextlib.contextmanager
-def _temp_seed(rng: np.random.RandomState, seed: float | Sequence[float] | None):
-    if seed is None:
-        yield
-        return
-    state = rng.get_state()
-    rng.seed(seed)
-    try:
-        yield
-    finally:
-        rng.set_state(state)
-
-
-class GROMaskFunc:
-    """Minimal mask generator matching CineVN's GROMaskFunc behavior."""
-
-    def __init__(self, accelerations: Sequence[int]):
-        self.accelerations = list(accelerations)
-        self.rng = np.random.RandomState()
-
-    @staticmethod
-    def _is_off_center(num_cols: int, padding_left: int, padding_right: int) -> bool:
-        center_idx_padded = (num_cols + padding_left + padding_right) // 2
-        center_idx_unpadded = num_cols // 2
-        return center_idx_padded - padding_left != center_idx_unpadded
-
-    def generate_mask(
-            self,
-            num_frames: int,
-            num_cols: int,
-            acceleration: int,
-            padding_left: int = 0,
-            padding_right: int = 0,
-            augment: bool = False,
-    ) -> np.ndarray:
-        if self._is_off_center(num_cols, padding_left, padding_right):
-            raise NotImplementedError('GRO does not support off-center masking caused by uneven padding')
-        num_samples_per_frame = round(num_cols / acceleration)
-        param = GROParam(PE=num_cols, FR=num_frames, n=num_samples_per_frame, E=1)
-        offset = self.rng.random() if augment else 0
-        samp = GRO(param, offset=offset)
-        return (samp.T[0] > 0).astype(np.float32)
-
-    def __call__(
-            self,
-            num_frames: int,
-            num_cols: int,
-            seed: float | Sequence[float] | None = None,
-            augment: bool = False,
-            padding_left: int = 0,
-            padding_right: int = 0,
-    ) -> np.ndarray:
-        with _temp_seed(self.rng, seed):
-            acceleration = int(self.rng.choice(self.accelerations))
-            mask = self.generate_mask(
-                num_frames, num_cols, acceleration, padding_left, padding_right, augment,
-            )
-        assert mask.ndim == 2, f'Mask should have 2 dimensions, but has {mask.ndim}'
-        assert mask.shape[0] == num_frames, 'Temporal size of mask and target shape do not match'
-        assert mask.shape[1] == num_cols, 'Number of columns of mask and target shape do not match'
-        return (mask > 0).astype(np.uint8)

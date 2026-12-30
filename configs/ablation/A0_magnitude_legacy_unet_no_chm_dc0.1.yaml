@@ -13,7 +13,6 @@ data:
   max_train_volumes: null
   max_val_volumes: null
   acceleration: 8
-  sampling_mode: gro
   acs_lines: 16
   mask_seed: 42
   calib_lines: 16
@@ -54,7 +53,6 @@ model:
   threshold_warmup_start_threshold: 0.0
   patch_chunk_size: 1024
   fft_norm: ortho
-  sampling_type: gro
   use_local_align: true
   use_temporal_router: true
   use_gate: true

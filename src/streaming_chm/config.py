@@ -35,7 +35,6 @@ DATA_DEFAULTS = {
     'max_train_volumes': None,
     'max_val_volumes': None,
     'acceleration': 8,
-    'sampling_mode': 'gro_acs',
     'acs_lines': 16,
     'mask_seed': 42,
     'calib_lines': 16,
@@ -74,7 +73,6 @@ MODEL_DEFAULTS = {
     'threshold_warmup_start_threshold': 0.0,
     'patch_chunk_size': 1024,
     'fft_norm': 'ortho',
-    'sampling_type': 'gro_acs',
     'use_local_align': True,
     'use_temporal_router': True,
     'use_gate': True,
@@ -197,14 +195,12 @@ def _prepare_data(data_cfg) -> dict:
         if d[key] is not None:
             d[key] = _require_int(f'data.{key}', d[key], minimum=1)
     d['acceleration'] = _require_int('data.acceleration', d['acceleration'], minimum=1)
-    if d['sampling_mode'] not in ('gro', 'gro_acs'):
-        raise ValueError("data.sampling_mode must be 'gro' or 'gro_acs'")
     d['acs_lines'] = _require_int('data.acs_lines', d['acs_lines'], minimum=1)
     _require_int('data.mask_seed', d['mask_seed'])
     if d['calib_lines'] is not None:
         d['calib_lines'] = _require_int('data.calib_lines', d['calib_lines'], minimum=1)
-        if d['sampling_mode'] == 'gro_acs' and d['calib_lines'] > d['acs_lines']:
-            raise ValueError('data.calib_lines must be <= data.acs_lines when sampling_mode=gro_acs')
+        if d['calib_lines'] > d['acs_lines']:
+            raise ValueError('data.calib_lines must be <= data.acs_lines')
     _require_number('data.sens_smooth_sigma', d['sens_smooth_sigma'], minimum=0.0)
     _require_number('data.sens_eps', d['sens_eps'], minimum=0.0, strict=True)
     return d
@@ -334,8 +330,6 @@ def _prepare_model(model_cfg) -> dict:
         m['patch_chunk_size'] = _require_int('model.patch_chunk_size', m['patch_chunk_size'], minimum=1)
     if m['fft_norm'] != 'ortho':
         raise ValueError(f"model.fft_norm must be 'ortho', got {m['fft_norm']!r}")
-    if m['sampling_type'] not in ('gro', 'gro_acs'):
-        raise ValueError("model.sampling_type must be 'gro' or 'gro_acs'")
     for key in ('use_local_align', 'use_temporal_router', 'use_gate'):
         m[key] = _require_bool(f'model.{key}', m[key])
     if m['use_chm'] and m['history_length'] < 1:

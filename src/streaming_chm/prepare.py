@@ -26,7 +26,6 @@ def prepare_tensors(sample, cfg: dict, device: torch.device, epoch: int | None =
     mask = generate_gro_mask(
         num_frames=t, height=h, width=w,
         acceleration=int(data_cfg.get('acceleration', 8)),
-        sampling_mode=data_cfg.get('sampling_mode', 'gro_acs'),
         acs_lines=int(data_cfg.get('acs_lines', 16)),
         seed=seed, device='cpu',
     ).unsqueeze(0).to(device=device, dtype=torch.float32)
@@ -37,7 +36,6 @@ def prepare_tensors(sample, cfg: dict, device: torch.device, epoch: int | None =
         calib_lines=data_cfg.get('calib_lines', 16),
         smooth_sigma=float(data_cfg.get('sens_smooth_sigma', 2.0)),
         sens_eps=float(data_cfg.get('sens_eps', 1e-6)),
-        sampling_mode=data_cfg.get('sampling_mode', 'gro_acs'),
         acs_lines=int(data_cfg.get('acs_lines', 16)),
         acceleration=int(data_cfg.get('acceleration', 8)),
         verbose=verbose,
@@ -78,7 +76,6 @@ def run_prepare(cfg: dict, manifest: str | None = None, force: bool = False, no_
         seed=seed,
         force=force,
         acceleration=int(data_cfg.get('acceleration', 8)),
-        sampling_mode=data_cfg.get('sampling_mode', 'gro_acs'),
         acs_lines=int(data_cfg.get('acs_lines', 16)),
         calib_lines=data_cfg.get('calib_lines', 16),
         smooth_sigma=float(data_cfg.get('sens_smooth_sigma', 2.0)),

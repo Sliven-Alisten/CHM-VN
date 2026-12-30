@@ -85,10 +85,9 @@ def run_check(cfg: dict, file: str | None = None) -> int:
 
     # --- Offline physics / baseline diagnostics (isolated from model inputs) ---
     calib_lines = cfg['data'].get('calib_lines', 16)
-    sampling_mode = cfg['data'].get('sampling_mode', 'gro_acs')
     acs_lines = int(cfg['data'].get('acs_lines', 16))
     acs = acs_coverage(
-        mask, calib_lines=calib_lines, sampling_mode=sampling_mode,
+        mask, calib_lines=calib_lines,
         acs_lines=acs_lines, acceleration=int(cfg['data'].get('acceleration', 8)),
     )
     sens_stats = sensitivity_normalization_stats(sens)
@@ -112,7 +111,6 @@ def run_check(cfg: dict, file: str | None = None) -> int:
         'count_gt_one': int((m_cpu > 1).sum()),
         'all_finite': bool(torch.isfinite(m_cpu).all()),
         'nominal_acceleration': nominal_r,
-        'sampling_mode': sampling_mode,
         'nominal_lines_per_frame': int(round(width_cols / nominal_r)),
         'sampled_lines_per_frame': [int(v) for v in lines_per_frame],
         'total_lines': total_pe_lines,
@@ -121,7 +119,7 @@ def run_check(cfg: dict, file: str | None = None) -> int:
         'actual_acceleration_mean': float((width_cols / lines_per_frame.clamp_min(1)).mean()),
     }
     print(
-        f"[mask_check] mode={sampling_mode} shape={mask_check['shape']} min={mask_check['min']} max={mask_check['max']} "
+        f"[mask_check] shape={mask_check['shape']} min={mask_check['min']} max={mask_check['max']} "
         f"all_binary={mask_check['all_binary_0_or_1']} neg={mask_check['count_negative']} "
         f"gt1={mask_check['count_gt_one']} sampled_lines/frame={mask_check['sampled_lines_per_frame']} "
         f"nominal_R={nominal_r} actual_R(total/sampled)={actual_r_total} "
@@ -129,7 +127,7 @@ def run_check(cfg: dict, file: str | None = None) -> int:
         flush=True,
     )
     print(
-        f"[acs_coverage][check] mode={sampling_mode} acs_lines={acs_lines} "
+        f"[acs_coverage][check] acs_lines={acs_lines} "
         f"acs_window={acs['acs_window']} acs_coverage={acs['acs_coverage_per_frame']} "
         f"calib_lines={calib_lines} calib_window={acs['calib_window']} "
         f"coverage_per_frame={[round(v, 4) for v in acs['coverage_per_frame']]} "
@@ -257,7 +255,6 @@ def run_check(cfg: dict, file: str | None = None) -> int:
         'frame_output_finite': bool(torch.isfinite(frame_output).all().item()),
         'history_len_after_frame0': int(state_len),
         'frame0_ms': round(dt * 1000.0, 2),
-        'sampling_type': cfg['data'].get('sampling_mode', 'gro_acs'),
         'dtype_precision': 'float32/complex64',
     }
     print('[model_check]', json.dumps(check, indent=2, ensure_ascii=False), flush=True)
