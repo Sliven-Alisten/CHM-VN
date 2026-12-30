@@ -2203,6 +2203,8 @@ class TestNewRequirements(unittest.TestCase):
                 if 'bias' in name:
                     param.zero_()
             chm.out_proj.bias.fill_(3.0)
+        for proj in (chm.history_proj, chm.state_align.q_proj, chm.state_align.k_proj):
+            self._identity_proj(proj, 8)
         x = torch.randn(1, 8, 4, 4, device=DEVICE, requires_grad=True)
         h = (-x.detach()).clone()
         out, info = chm(x, [h], return_attn=True)
@@ -2225,6 +2227,8 @@ class TestNewRequirements(unittest.TestCase):
                 if 'bias' in name:
                     param.zero_()
             chm2.out_proj.bias.fill_(2.0)
+        for proj in (chm2.history_proj, chm2.state_align.q_proj, chm2.state_align.k_proj):
+            self._identity_proj(proj, 8)
         out2 = chm2(x, [h])
         self.assertTrue(torch.equal(out2, x))
 
