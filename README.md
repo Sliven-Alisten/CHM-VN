@@ -61,9 +61,9 @@ python -m unittest discover -s tests -v
 
 对当前帧测量计算 SENSE 伴随 $A_t^Hy_t$，按样本只在 H、W 维求 RMS 尺度，停止梯度并设置下限：
 
-\[
+$$
 s_t=\max\left(\sqrt{\operatorname{mean}_{H,W}\left|A_t^Hy_t\right|^2},\,10^{-6}\right).
-\]
+$$
 
 实部与虚部（或幅度）共享同一个 $s_t$。
 
@@ -71,54 +71,54 @@ s_t=\max\left(\sqrt{\operatorname{mean}_{H,W}\left|A_t^Hy_t\right|^2},\,10^{-6}\
 
 输入为 `complex64` 的 $x_t^k\in\mathbb{C}^{B\times H\times W}$。网络输入：
 
-\[
+$$
 x^{\mathrm{norm}}=\frac{x_t^k}{s_t},\qquad
 \mathrm{input}=\operatorname{stack}\left[\Re(x^{\mathrm{norm}}),\,\Im(x^{\mathrm{norm}})\right]\in\mathbb{R}^{B\times2\times H\times W}.
-\]
+$$
 
 U-Net 输出双通道 $\delta_t^k\in\mathbb{R}^{B\times2\times H\times W}$，分别表示归一化实部残差与虚部残差：
 
-\[
+$$
 \Delta_t^k=\delta_{t,0}^k+i\delta_{t,1}^k,\qquad
 z_t^k=x_t^k+s_t\Delta_t^k.
-\]
+$$
 
 `complex_ri` 模式不做幅度非负截断、不强制恢复原始相位、不预测单通道幅度残差；U-Net 使用普通实值 `Conv2d` 处理两个通道。SENSE、FFT/IFFT、CG 和 k-space 数据一致性始终在原始物理尺度上进行。AMP 环境下双通道复数转换与 CG 固定使用 `float32/complex64`。
 
 ### 2.3 `magnitude` 模式（公平消融保留）
 
-\[
+$$
 m_t^k=|x_t^k|,\qquad
 \mathrm{input}=\frac{m_t^k}{s_t}\in\mathbb{R}^{B\times1\times H\times W},
-\]
+$$
 
-\[
+$$
 z_t^k=\max(m_t^k+s_t\delta_t^k,0)\cdot\frac{x_t^k}{|x_t^k|+\epsilon}.
-\]
+$$
 
 ### 2.4 FIFO 编码一致性
 
 每帧最后一级 CG 完成后，使用**同一**表示与归一化方式编码最终重建结果，只写入一次 FIFO 并 detach：
 
-\[
+$$
 B_t=\operatorname{detach}\left(E_{\mathrm{bottleneck}}\left(\operatorname{enc}(x_t^K/s_t)\right)\right),
-\]
+$$
 
 其中 `enc` 在 `complex_ri` 下为 `stack([Re, Im])`，在 `magnitude` 下为 `|x|/s`。当前帧编码与历史帧编码完全一致。
 
 ### 2.5 物理数据一致性
 
-\[
+$$
 A_t(x)=M_t\odot\mathcal F(S_t\odot x),\qquad
 A_t^H(y)=\sum_c\overline{S_{t,c}}\odot\mathcal F^{-1}(M_t\odot y_c).
-\]
+$$
 
 每级求解：
 
-\[
+$$
 \min_u \frac12\|A_tu-y_t\|_2^2+\frac{0.1}{2}\|u-z_t^k\|_2^2
 \iff (A_t^HA_t+0.1I)u=A_t^Hy_t+0.1z_t^k,
-\]
+$$
 
 以 $z_t^k$ 为初值最多执行 5 步复数 CG（已收敛样本保持当前迭代），使用 complex64、逐样本实部 Hermitian 内积及有限值/正曲率检查，保留当前帧计算图。FFT/IFFT 仅作用于 H、W，使用中心化正交归一化。
 
@@ -153,39 +153,39 @@ A_t^H(y)=\sum_c\overline{S_{t,c}}\odot\mathcal F^{-1}(M_t\odot y_c).
 
 有效候选要求：在窗口内、与 Query 的交集非空、不越界、历史帧有效。余弦相似度只在 Q/K 共同有效像素上计算：
 
-\[
+$$
 \operatorname{dot}=\sum_{c,p\in\mathrm{both}} Q_{n,p,c}K_{q,p,c},\quad
 \|Q\|=\sqrt{\sum_{c,p\in\mathrm{both}}Q^2},\quad
 \|K\|=\sqrt{\sum_{c,p\in\mathrm{both}}K^2},
-\]
+$$
 
-\[
+$$
 \mathrm{sim}(Q,K)=\operatorname{clamp}\left(\frac{\operatorname{dot}}{\|Q\|\,\|K\|+\epsilon},-1,1\right).
-\]
+$$
 
 范数过小（`<=1e-8`）、全部 padding、越界候选与无效历史帧均被屏蔽。`similarity_type` 还支持原 `scaled_dot_product`：
 
-\[
+$$
 \mathrm{sim}=\frac{\sum Q\odot K\odot\mathrm{both}}{\sqrt{C\cdot|\mathrm{both}|}}.
-\]
+$$
 
 ### 4.2 自适应候选选择
 
 对每个 batch、历史帧、Query Patch 独立计算。先取有效局部候选最高相似度 $s_{\max}$，保留同时满足：
 
-\[
+$$
 s_c\ge\tau_{\mathrm{thr}}\quad\text{且}\quad s_c\ge s_{\max}-\Delta_{\mathrm{margin}}
-\]
+$$
 
 的候选，再按相似度保留最多 `max_candidates=4` 个。有效候选数允许为 0、1、2、3、4；不强制至少保留一个，也不用无效候选补足。`fixed_topk` 模式复现原 Top-3 逻辑（`topk=3`，softmax 对相似度不做 temperature 缩放；有效候选不足时用实际数量）。
 
 ### 4.3 候选聚合
 
-\[
+$$
 w_c=\operatorname{masked\_softmax}_{c\in\mathcal C}\left(\frac{s_c}{T}\right),\qquad
 \widehat V_{i,n}=\frac{\sum_c w_c\,\mathrm{valid}_{c}\,V_{i,c}}
 {\sum_c w_c\,\mathrm{valid}_{c}}.
-\]
+$$
 
 - 仅在有效候选上归一化；所有候选无效时 `weights=0`、聚合特征为 0，不产生 NaN/Inf。
 - 只有一个有效候选时权重严格为 1。
@@ -196,12 +196,12 @@ w_c=\operatorname{masked\_softmax}_{c\in\mathcal C}\left(\frac{s_c}{T}\right),\q
 
 Temporal Router 只在同一 Query 位置的历史帧之间计算，并将空间匹配成功 mask 传入：
 
-\[
+$$
 a_{i,n}=\operatorname{masked\_softmax}_{i}\left(
 \frac{q_n^\top k_{i,n}}{\sqrt{C\cdot|\mathrm{both}|}}+b_i
 \right),\qquad
 G_n=\sum_i a_{i,n}v_{i,n}.
-\]
+$$
 
 无有效空间匹配或整帧无效的历史帧不能参与时间 Softmax；若某 Query 所有历史帧均无匹配，则该位置历史增量严格为零。Router 不再执行任何全局空间注意力。
 
@@ -209,31 +209,31 @@ G_n=\sum_i a_{i,n}v_{i,n}.
 
 对每个历史帧/Query Patch：
 
-\[
+$$
 \mathrm{conf}_{i,n}=
 \begin{cases}
 \sigma\left(\dfrac{s_{\max}-\tau_{\mathrm{thr}}}{T_{\mathrm{conf}}}\right), & \text{存在有效选中候选},\\
 0, & \text{无有效候选}.
 \end{cases}
-\]
+$$
 
 通过 Temporal Router 权重聚合得到综合匹配置信度：
 
-\[
+$$
 C_n=\sum_i a_{i,n}\,\mathrm{conf}_{i,n},
-\]
+$$
 
 再按与 patch padding 完全一致的裁剪还原规则还原为 Bottleneck 空间尺寸 `[B,1,H_b,W_b]`。门控与最终输出：
 
-\[
+$$
 g=\sigma\left(\operatorname{Conv}_{1\times1}\left(
 \operatorname{SiLU}\left(\operatorname{Conv}_{1\times1}([F,U,|F-U|])\right)\right)\right),
 \qquad U=W_OG,
-\]
+$$
 
-\[
+$$
 \boxed{F_{\mathrm{out}}=F+\alpha_k\cdot C\cdot g\odot U}.
-\]
+$$
 
 - `alpha_k` 为每个生效 Cascade 独立可学习参数，初始化为 0.01。
 - 置信度只乘一次；不重复乘两次 confidence。
@@ -260,7 +260,7 @@ g=\sigma\left(\operatorname{Conv}_{1\times1}\left(
 
 ### 4.8 显存与性能
 
-- 新 Bottleneck 为 1/4 分辨率（默认 64 通道），空间 patch 数约为旧 1/8 分辨率的 4 倍。CHM 仅做局部窗口搜索与向量化 gather/topk/masked softmax，支持按 Query Patch 分块（默认 512），避免全局注意力矩阵与不必要特征复制。
+- 新 Bottleneck 为 1/4 分辨率（默认 64 通道），空间 patch 数约为旧 1/8 分辨率的 4 倍。CHM 仅做局部窗口搜索与向量化 gather/topk/masked softmax，支持按 Query Patch 分块（默认 1024），避免全局注意力矩阵与不必要特征复制。
 - 训练默认关闭诊断（`trainer.debug_logging=false`）：eager 路径以 `return_diagnostics=False` 调用 `model.step`，CUDA Graph 路径跳过诊断统计计算与累积，避免额外的 GPU 同步；开启 `trainer.debug_logging=true` 时才计算并写入 `debug_metrics.jsonl`；训练日志不保存完整 attention matrix。
 - 可选训练 AMP：`trainer.amp=true`（默认 false），U-Net 使用 autocast，CHM 数值计算、复数转换与 CG 保持 float32/complex64。
 - 进一步性能优化（默认启用）：`trainer.compile=true` 时对满足尺寸阈值的 CUDA 训练形状（`H*W >= 65536`，按帧数选取最多 3 个常见 `(C,H,W)`，总像素预算 `3*448*256`）使用 **CUDA Graph 捕获整帧训练步骤**（单帧 B=1 的 SENSE、10 Cascade 的 Encoder/CHM/Decoder/CG、历史特征编码、损失与反向传播一并捕获；每帧一次前向回放 + 一次反向回放，历史 FIFO 在反向入队后更新，数值检查 `check=False` 不做主机同步）。阶段由固定 Top-K 切换到自适应阈值时释放旧图并按新选择模式重新捕获；形状过小、AMP、`grad_diag_interval>0`、`compile=false` 或捕获失败时自动回退原 eager 路径。验证/评价/推理（`_validate`、`evaluate_streaming_chm.py`、`infer_streaming_chm.py`，含 `bypass_chm` / `wrong_history`）捕获仅前向的 CUDA Graph，逐帧输出与 eager 完全一致。此外：训练/验证数据加载使用后台线程预取 HDF5 与 GRO 掩码并 pinned 异步拷贝；偶数 H/W 的 SENSE 使用相位折叠等价中心化 FFT 路径；CG 使用实/虚交错视图并对数学校验提供 `check=False` 延迟检查；SSIM 7×7 均匀核按 dtype/device 缓存且不再在捕获期间构造主机张量；`estimate_sens_from_kspace` 仅在 `verbose=True` 时统计 ACS 覆盖率；默认 `patch_chunk_size=1024`。可通过 `--set trainer.compile=false` 关闭 CUDA Graph 加速或减小 `patch_chunk_size` 以适配小显存。
@@ -295,23 +295,23 @@ return x, state
 
 令有效帧集合为 $\Omega$，预测与 GT 均除以该帧 GT 最大值（下限 epsilon）得到 $p_t,g_t$；GT 尺度仅用于监督与评价。
 
-\[
+$$
 \mathcal L_{L1}=\frac1{|\Omega|}\sum_{t\in\Omega}\operatorname{mean}|p_t-g_t|
-\]
-\[
+$$
+$$
 \mathcal L_{SSIM}=\frac1{|\Omega|}\sum_{t\in\Omega}(1-\mathrm{SSIM}(p_t,g_t))
-\]
-\[
+$$
+$$
 \mathcal L_{DC}=\frac1{|\Omega|}\sum_{t\in\Omega}\frac{\|A_tx_t^K-y_t\|_2^2}{\|y_t\|_2^2+\epsilon}
-\]
-\[
+$$
+$$
 \mathcal L_{grad}=\frac1{|\Omega|}\sum_{t\in\Omega}\left[
 \operatorname{mean}|D_xp_t-D_xg_t|+\operatorname{mean}|D_y p_t-D_y g_t|\right]
-\]
+$$
 
-\[
+$$
 \boxed{\mathcal L=0.8\mathcal L_{L1}+0.2\mathcal L_{SSIM}+\lambda_{dc}\mathcal L_{DC}+\lambda_{grad}\mathcal L_{grad}}.
-\]
+$$
 
 - 默认 `trainer.l1_weight=0.8`、`ssim_weight=0.2`、`lambda_dc=1.0`、`lambda_grad=0.0`；推荐 Gradient Loss 实验使用 `lambda_grad=0.05`。
 - DC Loss 保持原有定义，在原始物理尺度计算且保留梯度；只调整训练损失中的 `trainer.lambda_dc`，CG 内部固定正则化系数仍为 0.1。
