@@ -481,10 +481,10 @@ python train_streaming_chm.py --device cuda --set model.use_chm=false --set mode
 运行：
 
 ```bash
-python -m unittest tests.test_streaming_chm -v
+python -m unittest discover -s tests -v
 ```
 
-当前 `tests/test_streaming_chm.py` 共 **48 个测试全部通过**（本机 Python 3.10.8、PyTorch 2.1.2+cu121、RTX 4090 24GB），覆盖：复数双通道互转/零残差恒等、magnitude 与 complex_ri 前向、2/3 次下采样与奇数尺寸、当前帧与 FIFO 编码一致性、余弦相似度公式、动态候选数 0/1/2/3/4、全低阈值严格恒等（即便输出投影含 bias）、单有效历史帧 Router、局部无匹配不影响其他位置、边界 padding/零范数、全无效 masked softmax 无 NaN、置信度/Gate 有限梯度、分块与非分块数值与梯度一致、FIFO 每帧一次写入/detach/样本与序列隔离/因果性、CG 固定 0.1、lambda_dc=1.0 与 Gradient Loss 梯度、三帧端到端反向、部分 Cascade CHM、预热 schedule 与 checkpoint resume、fixed_topk 回归、SENSE 伴随与二值 Mask 回归、HFEN/Gradient MAE/NMSE、三种历史诊断模式与首帧/有历史分组指标、全部消融 YAML 加载与一致性检查等。
+测试按职责拆在 `test_config.py`、`test_model.py`、`test_history.py`、`test_operators.py`、`test_training.py` 和 `test_requirements.py`，共享夹具集中在 `tests/_support.py`。共 **48 个测试**，覆盖复数双通道互转/零残差恒等、magnitude 与 complex_ri 前向、2/3 次下采样与奇数尺寸、当前帧与 FIFO 编码一致性、余弦相似度公式、动态候选数 0/1/2/3/4、全低阈值严格恒等（即便输出投影含 bias）、单有效历史帧 Router、局部无匹配不影响其他位置、边界 padding/零范数、全无效 masked softmax 无 NaN、置信度/Gate 有限梯度、分块与非分块数值与梯度一致、FIFO 每帧一次写入/detach/样本与序列隔离/因果性、CG 固定 0.1、lambda_dc=1.0 与 Gradient Loss 梯度、三帧端到端反向、部分 Cascade CHM、预热 schedule 与 checkpoint resume、fixed_topk 回归、SENSE 伴随与二值 Mask 回归、HFEN/Gradient MAE/NMSE、三种历史诊断模式与首帧/有历史分组指标、全部消融 YAML 加载与一致性检查等。GitHub Actions 在 Python 3.10 与 3.11 的 CPU 环境运行该测试集。
 
 - **CPU 合成小尺寸冒烟**（`CUDA_VISIBLE_DEVICES=""`，16×16、3 帧、2 Cascade、1 CG step，complex_ri 与 magnitude 各一次前向+反向）：两次输出均为 `(1,3,16,16)`，输出与全部参数梯度有限，耗时约 0.31s；CPU 诊断路径返回 21 个字段且有限。
 - **CUDA 真实尺寸测试**（448×256、4 线圈、15 帧测试 volume，未训练随机权重仅用于显存/性能/管线验证，不代表重建质量）：
