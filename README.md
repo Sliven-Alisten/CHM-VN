@@ -62,7 +62,7 @@ python -m unittest discover -s tests -v
 对当前帧测量计算 SENSE 伴随 $A_t^Hy_t$，按样本只在 H、W 维求 RMS 尺度，停止梯度并设置下限：
 
 $$
-s_t=\max\left(\sqrt{\operatorname{mean}_{H,W}\left|A_t^Hy_t\right|^2},\,10^{-6}\right).
+s_t=\max\left(\sqrt{\mathrm{mean}_{H,W}\left|A_t^Hy_t\right|^2},\,10^{-6}\right).
 $$
 
 实部与虚部（或幅度）共享同一个 $s_t$。
@@ -73,7 +73,7 @@ $$
 
 $$
 x^{\mathrm{norm}}=\frac{x_t^k}{s_t},\qquad
-\mathrm{input}=\operatorname{stack}\left[\Re(x^{\mathrm{norm}}),\,\Im(x^{\mathrm{norm}})\right]\in\mathbb{R}^{B\times2\times H\times W}.
+\mathrm{input}=\mathrm{stack}\left[\Re(x^{\mathrm{norm}}),\,\Im(x^{\mathrm{norm}})\right]\in\mathbb{R}^{B\times2\times H\times W}.
 $$
 
 U-Net 输出双通道 $\delta_t^k\in\mathbb{R}^{B\times2\times H\times W}$，分别表示归一化实部残差与虚部残差：
@@ -101,7 +101,7 @@ $$
 每帧最后一级 CG 完成后，使用**同一**表示与归一化方式编码最终重建结果，只写入一次 FIFO 并 detach：
 
 $$
-B_t=\operatorname{detach}\left(E_{\mathrm{bottleneck}}\left(\operatorname{enc}(x_t^K/s_t)\right)\right),
+B_t=\mathrm{detach}\left(E_{\mathrm{bottleneck}}\left(\mathrm{enc}(x_t^K/s_t)\right)\right),
 $$
 
 其中 `enc` 在 `complex_ri` 下为 `stack([Re, Im])`，在 `magnitude` 下为 `|x|/s`。当前帧编码与历史帧编码完全一致。
@@ -154,13 +154,13 @@ $$
 有效候选要求：在窗口内、与 Query 的交集非空、不越界、历史帧有效。余弦相似度只在 Q/K 共同有效像素上计算：
 
 $$
-\operatorname{dot}=\sum_{c,p\in\mathrm{both}} Q_{n,p,c}K_{q,p,c},\quad
+\mathrm{dot}=\sum_{c,p\in\mathrm{both}} Q_{n,p,c}K_{q,p,c},\quad
 \|Q\|=\sqrt{\sum_{c,p\in\mathrm{both}}Q^2},\quad
 \|K\|=\sqrt{\sum_{c,p\in\mathrm{both}}K^2},
 $$
 
 $$
-\mathrm{sim}(Q,K)=\operatorname{clamp}\left(\frac{\operatorname{dot}}{\|Q\|\,\|K\|+\epsilon},-1,1\right).
+\mathrm{sim}(Q,K)=\mathrm{clamp}\left(\frac{\mathrm{dot}}{\|Q\|\,\|K\|+\epsilon},-1,1\right).
 $$
 
 范数过小（`<=1e-8`）、全部 padding、越界候选与无效历史帧均被屏蔽。`similarity_type` 还支持原 `scaled_dot_product`：
@@ -182,7 +182,7 @@ $$
 ### 4.3 候选聚合
 
 $$
-w_c=\operatorname{masked\_softmax}_{c\in\mathcal C}\left(\frac{s_c}{T}\right),\qquad
+w_c=\mathrm{masked\_softmax}_{c\in\mathcal C}\left(\frac{s_c}{T}\right),\qquad
 \widehat V_{i,n}=\frac{\sum_c w_c\,\mathrm{valid}_{c}\,V_{i,c}}
 {\sum_c w_c\,\mathrm{valid}_{c}}.
 $$
@@ -197,7 +197,7 @@ $$
 Temporal Router 只在同一 Query 位置的历史帧之间计算，并将空间匹配成功 mask 传入：
 
 $$
-a_{i,n}=\operatorname{masked\_softmax}_{i}\left(
+a_{i,n}=\mathrm{masked\_softmax}_{i}\left(
 \frac{q_n^\top k_{i,n}}{\sqrt{C\cdot|\mathrm{both}|}}+b_i
 \right),\qquad
 G_n=\sum_i a_{i,n}v_{i,n}.
@@ -226,8 +226,8 @@ $$
 再按与 patch padding 完全一致的裁剪还原规则还原为 Bottleneck 空间尺寸 `[B,1,H_b,W_b]`。门控与最终输出：
 
 $$
-g=\sigma\left(\operatorname{Conv}_{1\times1}\left(
-\operatorname{SiLU}\left(\operatorname{Conv}_{1\times1}([F,U,|F-U|])\right)\right)\right),
+g=\sigma\left(\mathrm{Conv}_{1\times1}\left(
+\mathrm{SiLU}\left(\mathrm{Conv}_{1\times1}([F,U,|F-U|])\right)\right)\right),
 \qquad U=W_OG,
 $$
 
@@ -296,7 +296,7 @@ return x, state
 令有效帧集合为 $\Omega$，预测与 GT 均除以该帧 GT 最大值（下限 epsilon）得到 $p_t,g_t$；GT 尺度仅用于监督与评价。
 
 $$
-\mathcal L_{L1}=\frac1{|\Omega|}\sum_{t\in\Omega}\operatorname{mean}|p_t-g_t|
+\mathcal L_{L1}=\frac1{|\Omega|}\sum_{t\in\Omega}\mathrm{mean}|p_t-g_t|
 $$
 $$
 \mathcal L_{SSIM}=\frac1{|\Omega|}\sum_{t\in\Omega}(1-\mathrm{SSIM}(p_t,g_t))
@@ -306,7 +306,7 @@ $$
 $$
 $$
 \mathcal L_{grad}=\frac1{|\Omega|}\sum_{t\in\Omega}\left[
-\operatorname{mean}|D_xp_t-D_xg_t|+\operatorname{mean}|D_y p_t-D_y g_t|\right]
+\mathrm{mean}|D_xp_t-D_xg_t|+\mathrm{mean}|D_y p_t-D_y g_t|\right]
 $$
 
 $$
