@@ -1,7 +1,15 @@
 __pycache__/
+*.py[cod]
 .venv/
 .vscode/
 .idea/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
 evaluations/
 runs/
 logs/

@@ -3,4 +3,3 @@ h5py
 numpy<2.0.0
 PyYAML
 torch==2.0.*
-torchmetrics

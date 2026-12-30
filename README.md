@@ -2,6 +2,31 @@
 
 基于 [CineVN](https://github.com/marcvornehm/CineVN) 的展开式重建框架与 [TURTLE](https://github.com/Ascend-Research/Turtle) 的因果历史建模思想，CHM-VN 利用已完成重建的历史帧辅助当前帧恢复。
 
+## 项目结构与环境
+
+代码按用途放置，入口脚本留在仓库根目录，模型实现集中在 `src/streaming_chm/`：
+
+```text
+configs/                 默认配置与消融实验配置
+src/streaming_chm/       模型、CHM、CG/SENSE、数据、训练、评价实现
+tests/                   单元测试
+splits/                  数据划分清单与准备报告
+exp02_150ep/             历史实验记录
+prepare_*.py             数据准备与检查入口
+train_*.py               训练入口
+evaluate_*.py            评价入口
+infer_*.py               推理入口
+```
+
+`runs/`、数据目录和 Python 缓存已加入 `.gitignore`，运行结果应写入 `runs/`，避免新日志和 checkpoint 混进源码提交。当前依赖安装方式：
+
+```bash
+python -m pip install -r requirements.txt
+python -m unittest discover -s tests -v
+```
+
+`requirements.txt` 固定 PyTorch 2.0.x，并配置 CUDA 11.8 wheel 索引；CPU 环境可按 PyTorch 官方安装命令替换对应 wheel。
+
 当前版本已完成：双通道复数 U-Net（`complex_ri`）、动态空间 U-Net 层级（默认 `[16,32,64]`、2 次下采样）、余弦相似度 + 自适应阈值 + 显式匹配置信度的瓶颈 CHM、阈值/置信度预热、按 Cascade 启用 CHM、DC Loss 权重 1.0、可选 Gradient Loss、完整训练统计与 HFEN/Gradient MAE/NMSE 评价、三种历史诊断模式、按 Query Patch 分块、可选 AMP，以及默认启用的 CUDA Graph 整帧训练/前向推理加速与后台数据预取。旧单通道幅度模式与 `[16,24,32,48]`（3 次下采样）结构保留用于消融复现。本次未启动任何新的 150 epoch 完整训练；既有 `exp02_150ep` 与数据划分未改动，历史未跟踪的 `exp03_no_chm_150ep` 记录未纳入本次提交。
 
 ## 1. 整体架构
