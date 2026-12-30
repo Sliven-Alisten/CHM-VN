@@ -13,6 +13,8 @@ data:
   max_train_volumes: null
   max_val_volumes: null
   acceleration: 8
+  sampling_mode: gro
+  acs_lines: 16
   mask_seed: 42
   calib_lines: 16
   sens_smooth_sigma: 2.0

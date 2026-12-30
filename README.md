@@ -1,91 +1,91 @@
-# CHM-VN：因果历史建模与物理数据一致性的 MRI 逐帧重建
+# CHM-VN�������ʷ��ģ����������һ���Ե� MRI ��֡�ؽ�
 
-基于 [CineVN](https://github.com/marcvornehm/CineVN) 的展开式重建框架与 [TURTLE](https://github.com/Ascend-Research/Turtle) 的因果历史建模思想，CHM-VN 利用已完成重建的历史帧辅助当前帧恢复。
+���� [CineVN](https://github.com/marcvornehm/CineVN) ��չ��ʽ�ؽ������ [TURTLE](https://github.com/Ascend-Research/Turtle) �������ʷ��ģ˼�룬CHM-VN ����������ؽ�����ʷ֡������ǰ֡�ָ���
 
-## 项目结构与环境
+## ��Ŀ�ṹ�뻷��
 
-代码按用途放置，入口脚本留在仓库根目录，模型实现集中在 `src/streaming_chm/`：
+���밴��;���ã���ڽű����ڲֿ��Ŀ¼��ģ��ʵ�ּ����� `src/streaming_chm/`��
 
 ```text
-configs/                 默认配置与消融实验配置
-src/streaming_chm/       模型、CHM、CG/SENSE、数据、训练、评价实现
-tests/                   单元测试
-splits/                  数据划分清单与准备报告
-exp02_150ep/             历史实验记录
-prepare_*.py             数据准备与检查入口
-train_*.py               训练入口
-evaluate_*.py            评价入口
-infer_*.py               推理入口
+configs/                 Ĭ������������ʵ������
+src/streaming_chm/       ģ�͡�CHM��CG/SENSE�����ݡ�ѵ��������ʵ��
+tests/                   ��Ԫ����
+splits/                  ���ݻ����嵥��׼������
+exp02_150ep/             ��ʷʵ���¼
+prepare_*.py             ����׼���������
+train_*.py               ѵ�����
+evaluate_*.py            �������
+infer_*.py               �������
 ```
 
-`runs/`、数据目录和 Python 缓存已加入 `.gitignore`，运行结果应写入 `runs/`，避免新日志和 checkpoint 混进源码提交。当前依赖安装方式：
+`runs/`������Ŀ¼�� Python �����Ѽ��� `.gitignore`�����н��Ӧд�� `runs/`����������־�� checkpoint ���Դ���ύ����ǰ������װ��ʽ��
 
 ```bash
 python -m pip install -r requirements.txt
 python -m unittest discover -s tests -v
 ```
 
-`requirements.txt` 固定 PyTorch 2.0.x，并配置 CUDA 11.8 wheel 索引；CPU 环境可按 PyTorch 官方安装命令替换对应 wheel。
+`requirements.txt` �̶� PyTorch 2.0.x�������� CUDA 11.8 wheel ������CPU �����ɰ� PyTorch �ٷ���װ�����滻��Ӧ wheel��
 
-当前版本已完成：双通道复数 U-Net（`complex_ri`）、动态空间 U-Net 层级（默认 `[16,32,64]`、2 次下采样）、余弦相似度 + 自适应阈值 + 显式匹配置信度的瓶颈 CHM、阈值/置信度预热、按 Cascade 启用 CHM、DC Loss 权重 1.0、可选 Gradient Loss、完整训练统计与 HFEN/Gradient MAE/NMSE 评价、三种历史诊断模式、按 Query Patch 分块、可选 AMP，以及默认启用的 CUDA Graph 整帧训练/前向推理加速与后台数据预取。旧单通道幅度模式与 `[16,24,32,48]`（3 次下采样）结构保留用于消融复现。本次未启动任何新的 150 epoch 完整训练；既有 `exp02_150ep` 与数据划分未改动，历史未跟踪的 `exp03_no_chm_150ep` 记录未纳入本次提交。
+��ǰ�汾����ɣ�˫ͨ������ U-Net��`complex_ri`������̬�ռ� U-Net �㼶��Ĭ�� `[16,32,64]`��2 ���²��������������ƶ� + ����Ӧ��ֵ + ��ʽƥ�����Ŷȵ�ƿ�� CHM����ֵ/���Ŷ�Ԥ�ȡ��� Cascade ���� CHM��DC Loss Ȩ�� 1.0����ѡ Gradient Loss������ѵ��ͳ���� HFEN/Gradient MAE/NMSE ���ۡ�������ʷ���ģʽ���� Query Patch �ֿ顢��ѡ AMP���Լ�Ĭ�����õ� CUDA Graph ��֡ѵ��/ǰ�������������̨����Ԥȡ���ɵ�ͨ������ģʽ�� `[16,24,32,48]`��3 ���²������ṹ�����������ڸ��֡�����δ�����κ��µ� 150 epoch ����ѵ�������� `exp02_150ep` �����ݻ���δ�Ķ�����ʷδ���ٵ� `exp03_no_chm_150ep` ��¼δ���뱾���ύ��
 
-## 1. 整体架构
+## 1. ����ܹ�
 
-默认配置（`configs/streaming_chm.yaml`，对应 B4 + DC=1.0）：
+Ĭ�����ã�`configs/streaming_chm.yaml`����Ӧ B4 + DC=1.0����
 
 ```text
-当前测量 y_t → SENSE adjoint → x_t^0 = A_t^H y_t
-    ↓ 每个 Cascade（共 10 级）
-复数归一化（实部/虚部共享 scale） → Shared Encoder → Bottleneck CHM ← History FIFO
-                                                        ↓
-                                   独立 Decoder + 当前帧 skip features
-                                                        ↓
-                         双通道实/虚部残差 → z = x + delta_complex * scale
-                                                        ↓
-                             复数 CG Data Consistency（固定 λ=0.1，5 步）
-                                                        ↓
+��ǰ���� y_t �� SENSE adjoint �� x_t^0 = A_t^H y_t
+    �� ÿ�� Cascade���� 10 ����
+������һ����ʵ��/�鲿���� scale�� �� Shared Encoder �� Bottleneck CHM �� History FIFO
+                                                        ��
+                                   ���� Decoder + ��ǰ֡ skip features
+                                                        ��
+                         ˫ͨ��ʵ/�鲿�в� �� z = x + delta_complex * scale
+                                                        ��
+                             ���� CG Data Consistency���̶� ��=0.1��5 ����
+                                                        ��
                                                   x_t^{k+1}
-    ↓ 最后一级完成
-最终重建 x_t^K → Shared Encoder（同表示归一化）→ detach → FIFO 写入一次
+    �� ���һ�����
+�����ؽ� x_t^K �� Shared Encoder��ͬ��ʾ��һ������ detach �� FIFO д��һ��
 ```
 
-- 默认 10 个 Cascade，每级 CG 固定 5 步，CG 正则化系数固定为 `0.1`（不是训练参数，也不随 `lambda_dc` 改变）。
-- 共享 Encoder，每个 Cascade 独立 Decoder 与独立 CHM（仅启用的 Cascade 有 CHM 参数）。
-- 默认拓扑：`complex_ri`，`encoder_channels=[16,32,64]`，`num_pool_layers=2`，`input_channels=2`，`output_channels=2`。
-- 默认 CHM：`cosine` + `adaptive_threshold`（阈值 0.60、相对 margin 0.10、最多 4 个候选）+ 显式匹配置信度（`confidence_temperature=0.10`）+ 阈值预热。
-- 默认损失：`0.8*L1 + 0.2*(1-SSIM) + 1.0*DC_Loss + 0.0*Gradient_Loss`。
+- Ĭ�� 10 �� Cascade��ÿ�� CG �̶� 5 ����CG ����ϵ���̶�Ϊ `0.1`������ѵ��������Ҳ���� `lambda_dc` �ı䣩��
+- ���� Encoder��ÿ�� Cascade ���� Decoder ����� CHM�������õ� Cascade �� CHM ��������
+- Ĭ�����ˣ�`complex_ri`��`encoder_channels=[16,32,64]`��`num_pool_layers=2`��`input_channels=2`��`output_channels=2`��
+- Ĭ�� CHM��`cosine` + `adaptive_threshold`����ֵ 0.60����� margin 0.10����� 4 ����ѡ��+ ��ʽƥ�����Ŷȣ�`confidence_temperature=0.10`��+ ��ֵԤ�ȡ�
+- Ĭ����ʧ��`0.8*L1 + 0.2*(1-SSIM) + 1.0*DC_Loss + 0.0*Gradient_Loss`��
 
-## 2. 图像表示与数学定义
+## 2. ͼ���ʾ����ѧ����
 
-### 2.1 共享测量尺度
+### 2.1 ���������߶�
 
-对当前帧测量计算 SENSE 伴随 $A_t^Hy_t$，按样本只在 H、W 维求 RMS 尺度，停止梯度并设置下限：
+�Ե�ǰ֡�������� SENSE ���� $A_t^Hy_t$��������ֻ�� H��W ά�� RMS �߶ȣ�ֹͣ�ݶȲ��������ޣ�
 
 $$
 s_t=\max\left(\sqrt{\mathrm{mean}_{H,W}\left|A_t^Hy_t\right|^2},\,10^{-6}\right).
 $$
 
-实部与虚部（或幅度）共享同一个 $s_t$。
+ʵ�����鲿������ȣ�����ͬһ�� $s_t$��
 
-### 2.2 `complex_ri` 模式（默认）
+### 2.2 `complex_ri` ģʽ��Ĭ�ϣ�
 
-输入为 `complex64` 的 $x_t^k\in\mathbb{C}^{B\times H\times W}$。网络输入：
+����Ϊ `complex64` �� $x_t^k\in\mathbb{C}^{B\times H\times W}$���������룺
 
 $$
 x^{\mathrm{norm}}=\frac{x_t^k}{s_t},\qquad
 \mathrm{input}=\mathrm{stack}\left[\Re(x^{\mathrm{norm}}),\,\Im(x^{\mathrm{norm}})\right]\in\mathbb{R}^{B\times2\times H\times W}.
 $$
 
-U-Net 输出双通道 $\delta_t^k\in\mathbb{R}^{B\times2\times H\times W}$，分别表示归一化实部残差与虚部残差：
+U-Net ���˫ͨ�� $\delta_t^k\in\mathbb{R}^{B\times2\times H\times W}$���ֱ��ʾ��һ��ʵ���в����鲿�в
 
 $$
 \Delta_t^k=\delta_{t,0}^k+i\delta_{t,1}^k,\qquad
 z_t^k=x_t^k+s_t\Delta_t^k.
 $$
 
-`complex_ri` 模式不做幅度非负截断、不强制恢复原始相位、不预测单通道幅度残差；U-Net 使用普通实值 `Conv2d` 处理两个通道。SENSE、FFT/IFFT、CG 和 k-space 数据一致性始终在原始物理尺度上进行。AMP 环境下双通道复数转换与 CG 固定使用 `float32/complex64`。
+`complex_ri` ģʽ�������ȷǸ��ضϡ���ǿ�ƻָ�ԭʼ��λ����Ԥ�ⵥͨ�����ȲвU-Net ʹ����ͨʵֵ `Conv2d` ��������ͨ����SENSE��FFT/IFFT��CG �� k-space ����һ����ʼ����ԭʼ�����߶��Ͻ��С�AMP ������˫ͨ������ת���� CG �̶�ʹ�� `float32/complex64`��
 
-### 2.3 `magnitude` 模式（公平消融保留）
+### 2.3 `magnitude` ģʽ����ƽ���ڱ�����
 
 $$
 m_t^k=|x_t^k|,\qquad
@@ -96,62 +96,62 @@ $$
 z_t^k=\max(m_t^k+s_t\delta_t^k,0)\cdot\frac{x_t^k}{|x_t^k|+\epsilon}.
 $$
 
-### 2.4 FIFO 编码一致性
+### 2.4 FIFO ����һ����
 
-每帧最后一级 CG 完成后，使用**同一**表示与归一化方式编码最终重建结果，只写入一次 FIFO 并 detach：
+ÿ֡���һ�� CG ��ɺ�ʹ��**ͬһ**��ʾ���һ����ʽ���������ؽ������ֻд��һ�� FIFO �� detach��
 
 $$
 B_t=\mathrm{detach}\left(E_{\mathrm{bottleneck}}\left(\mathrm{enc}(x_t^K/s_t)\right)\right),
 $$
 
-其中 `enc` 在 `complex_ri` 下为 `stack([Re, Im])`，在 `magnitude` 下为 `|x|/s`。当前帧编码与历史帧编码完全一致。
+���� `enc` �� `complex_ri` ��Ϊ `stack([Re, Im])`���� `magnitude` ��Ϊ `|x|/s`����ǰ֡��������ʷ֡������ȫһ�¡�
 
-### 2.5 物理数据一致性
+### 2.5 ��������һ����
 
 $$
 A_t(x)=M_t\odot\mathcal F(S_t\odot x),\qquad
 A_t^H(y)=\sum_c\overline{S_{t,c}}\odot\mathcal F^{-1}(M_t\odot y_c).
 $$
 
-每级求解：
+ÿ����⣺
 
 $$
 \min_u \frac12\|A_tu-y_t\|_2^2+\frac{0.1}{2}\|u-z_t^k\|_2^2
 \iff (A_t^HA_t+0.1I)u=A_t^Hy_t+0.1z_t^k,
 $$
 
-以 $z_t^k$ 为初值最多执行 5 步复数 CG（已收敛样本保持当前迭代），使用 complex64、逐样本实部 Hermitian 内积及有限值/正曲率检查，保留当前帧计算图。FFT/IFFT 仅作用于 H、W，使用中心化正交归一化。
+�� $z_t^k$ Ϊ��ֵ���ִ�� 5 ������ CG���������������ֵ�ǰ��������ʹ�� complex64��������ʵ�� Hermitian �ڻ�������ֵ/�����ʼ�飬������ǰ֡����ͼ��FFT/IFFT �������� H��W��ʹ�����Ļ�������һ����
 
-## 3. 动态空间 U-Net 结构
+## 3. ��̬�ռ� U-Net �ṹ
 
-网络由 `encoder_channels` 与 `num_pool_layers` 动态构造，只有一套网络代码。要求 `len(encoder_channels) == num_pool_layers + 1`。每个层级使用 `3×3 Conv2d`、Residual Conv Block、`AvgPool2d(2,2)` 下采样、nearest interpolation 上采样、Encoder-Decoder skip 融合，输出层为 1×1 线性卷积。
+������ `encoder_channels` �� `num_pool_layers` ��̬���죬ֻ��һ��������롣Ҫ�� `len(encoder_channels) == num_pool_layers + 1`��ÿ���㼶ʹ�� `3��3 Conv2d`��Residual Conv Block��`AvgPool2d(2,2)` �²�����nearest interpolation �ϲ�����Encoder-Decoder skip �ںϣ������Ϊ 1��1 ���Ծ�����
 
-默认 `encoder_channels=[16,32,64]`、`num_pool_layers=2`、`image_representation=complex_ri`（2 通道），448×256 示例尺寸：
+Ĭ�� `encoder_channels=[16,32,64]`��`num_pool_layers=2`��`image_representation=complex_ri`��2 ͨ������448��256 ʾ���ߴ磺
 
-| 层级 | 张量尺寸（省略 batch） |
+| �㼶 | �����ߴ磨ʡ�� batch�� |
 |---|---|
-| Input | 2×448×256 |
-| Encoder0 (stem) | 16×448×256 |
-| Down1 (AvgPool2d + block) | 32×224×128 |
-| Down2 (AvgPool2d + block) | 64×112×64 |
-| Bottleneck (2 个 Residual Conv Block) | 64×112×64 |
-| Adaptive CHM | 64×112×64 |
-| Decoder1 (nearest ↑ + conv + skip fuse) | 32×224×128 |
-| Decoder0 (nearest ↑ + conv + skip fuse) | 16×448×256 |
-| Output (1×1 linear) | 2×448×256 |
+| Input | 2��448��256 |
+| Encoder0 (stem) | 16��448��256 |
+| Down1 (AvgPool2d + block) | 32��224��128 |
+| Down2 (AvgPool2d + block) | 64��112��64 |
+| Bottleneck (2 �� Residual Conv Block) | 64��112��64 |
+| Adaptive CHM | 64��112��64 |
+| Decoder1 (nearest �� + conv + skip fuse) | 32��224��128 |
+| Decoder0 (nearest �� + conv + skip fuse) | 16��448��256 |
+| Output (1��1 linear) | 2��448��256 |
 
-- 奇数 H/W：网络瓶颈为向下取整分辨率，解码器每级显式插值到实际 encoder skip 的尺寸，最后输出恢复精确输入 H/W。
-- `normalization` 支持 `groupnorm`（默认）与 `instancenorm`；`activation` 支持 `silu`（默认）与 `leakyrelu`（斜率 0.01）。
-- 保留原 `[16,24,32,48]`、`num_pool_layers=3` 作为可复现实验配置（通过同一动态构造器实现）。
-- 不引入非因果时间卷积，不访问未来帧。
+- ���� H/W������ƿ��Ϊ����ȡ���ֱ��ʣ�������ÿ����ʽ��ֵ��ʵ�� encoder skip �ĳߴ磬�������ָ���ȷ���� H/W��
+- `normalization` ֧�� `groupnorm`��Ĭ�ϣ��� `instancenorm`��`activation` ֧�� `silu`��Ĭ�ϣ��� `leakyrelu`��б�� 0.01����
+- ����ԭ `[16,24,32,48]`��`num_pool_layers=3` ��Ϊ�ɸ���ʵ�����ã�ͨ��ͬһ��̬������ʵ�֣���
+- ����������ʱ�������������δ��֡��
 
 ## 4. Adaptive CHM
 
-### 4.1 局部候选与相似度
+### 4.1 �ֲ���ѡ�����ƶ�
 
-当前特征与各历史帧特征投影为 Q/K/V，并划分为不重叠的 `patch_size×patch_size` patch；Bottleneck 高宽向上补齐到 `patch_size` 倍数（padding mask 保留部分有效边缘 patch），每个 Query 在对应位置周围 `search_window×search_window` 网格内检索，只 gather 局部候选，不构造全局 N×N 矩阵。
+��ǰ���������ʷ֡����ͶӰΪ Q/K/V��������Ϊ���ص��� `patch_size��patch_size` patch��Bottleneck �߿����ϲ��뵽 `patch_size` ������padding mask ����������Ч��Ե patch����ÿ�� Query �ڶ�Ӧλ����Χ `search_window��search_window` �����ڼ�����ֻ gather �ֲ���ѡ��������ȫ�� N��N ����
 
-有效候选要求：在窗口内、与 Query 的交集非空、不越界、历史帧有效。余弦相似度只在 Q/K 共同有效像素上计算：
+��Ч��ѡҪ���ڴ����ڡ��� Query �Ľ����ǿա���Խ�硢��ʷ֡��Ч���������ƶ�ֻ�� Q/K ��ͬ��Ч�����ϼ��㣺
 
 $$
 \mathrm{dot}=\sum_{c,p\in\mathrm{both}} Q_{n,p,c}K_{q,p,c},\quad
@@ -163,23 +163,23 @@ $$
 \mathrm{sim}(Q,K)=\mathrm{clamp}\left(\frac{\mathrm{dot}}{\|Q\|\,\|K\|+\epsilon},-1,1\right).
 $$
 
-范数过小（`<=1e-8`）、全部 padding、越界候选与无效历史帧均被屏蔽。`similarity_type` 还支持原 `scaled_dot_product`：
+������С��`<=1e-8`����ȫ�� padding��Խ���ѡ����Ч��ʷ֡�������Ρ�`similarity_type` ��֧��ԭ `scaled_dot_product`��
 
 $$
 \mathrm{sim}=\frac{\sum Q\odot K\odot\mathrm{both}}{\sqrt{C\cdot|\mathrm{both}|}}.
 $$
 
-### 4.2 自适应候选选择
+### 4.2 ����Ӧ��ѡѡ��
 
-对每个 batch、历史帧、Query Patch 独立计算。先取有效局部候选最高相似度 $s_{\max}$，保留同时满足：
+��ÿ�� batch����ʷ֡��Query Patch �������㡣��ȡ��Ч�ֲ���ѡ������ƶ� $s_{\max}$������ͬʱ���㣺
 
 $$
-s_c\ge\tau_{\mathrm{thr}}\quad\text{且}\quad s_c\ge s_{\max}-\Delta_{\mathrm{margin}}
+s_c\ge\tau_{\mathrm{thr}}\quad\text{��}\quad s_c\ge s_{\max}-\Delta_{\mathrm{margin}}
 $$
 
-的候选，再按相似度保留最多 `max_candidates=4` 个。有效候选数允许为 0、1、2、3、4；不强制至少保留一个，也不用无效候选补足。`fixed_topk` 模式复现原 Top-3 逻辑（`topk=3`，softmax 对相似度不做 temperature 缩放；有效候选不足时用实际数量）。
+�ĺ�ѡ���ٰ����ƶȱ������ `max_candidates=4` ������Ч��ѡ������Ϊ 0��1��2��3��4����ǿ�����ٱ���һ����Ҳ������Ч��ѡ���㡣`fixed_topk` ģʽ����ԭ Top-3 �߼���`topk=3`��softmax �����ƶȲ��� temperature ���ţ���Ч��ѡ����ʱ��ʵ����������
 
-### 4.3 候选聚合
+### 4.3 ��ѡ�ۺ�
 
 $$
 w_c=\mathrm{masked\_softmax}_{c\in\mathcal C}\left(\frac{s_c}{T}\right),\qquad
@@ -187,14 +187,14 @@ w_c=\mathrm{masked\_softmax}_{c\in\mathcal C}\left(\frac{s_c}{T}\right),\qquad
 {\sum_c w_c\,\mathrm{valid}_{c}}.
 $$
 
-- 仅在有效候选上归一化；所有候选无效时 `weights=0`、聚合特征为 0，不产生 NaN/Inf。
-- 只有一个有效候选时权重严格为 1。
-- 保留像素级有效贡献归一化，避免边界 padding 稀释；输出裁剪回原 Bottleneck 尺寸，不裁剪原始 MRI 边缘。
-- 全局/局部计算分块可配置：`patch_chunk_size`（默认 1024；设 `null` 关闭分块）。分块仅在 Query Patch 维切分，已验证分块前后输出与梯度一致；数值敏感的余弦归一化与 masked softmax 内部固定 float32。
+- ������Ч��ѡ�Ϲ�һ�������к�ѡ��Чʱ `weights=0`���ۺ�����Ϊ 0�������� NaN/Inf��
+- ֻ��һ����Ч��ѡʱȨ���ϸ�Ϊ 1��
+- �������ؼ���Ч���׹�һ��������߽� padding ϡ�ͣ�����ü���ԭ Bottleneck �ߴ磬���ü�ԭʼ MRI ��Ե��
+- ȫ��/�ֲ�����ֿ�����ã�`patch_chunk_size`��Ĭ�� 1024���� `null` �رշֿ飩���ֿ���� Query Patch ά�з֣�����֤�ֿ�ǰ��������ݶ�һ�£���ֵ���е����ҹ�һ���� masked softmax �ڲ��̶� float32��
 
 ### 4.4 Temporal Router
 
-Temporal Router 只在同一 Query 位置的历史帧之间计算，并将空间匹配成功 mask 传入：
+Temporal Router ֻ��ͬһ Query λ�õ���ʷ֮֡����㣬�����ռ�ƥ��ɹ� mask ���룺
 
 $$
 a_{i,n}=\mathrm{masked\_softmax}_{i}\left(
@@ -203,27 +203,27 @@ a_{i,n}=\mathrm{masked\_softmax}_{i}\left(
 G_n=\sum_i a_{i,n}v_{i,n}.
 $$
 
-无有效空间匹配或整帧无效的历史帧不能参与时间 Softmax；若某 Query 所有历史帧均无匹配，则该位置历史增量严格为零。Router 不再执行任何全局空间注意力。
+����Ч�ռ�ƥ�����֡��Ч����ʷ֡���ܲ���ʱ�� Softmax����ĳ Query ������ʷ֡����ƥ�䣬���λ����ʷ�����ϸ�Ϊ�㡣Router ����ִ���κ�ȫ�ֿռ�ע������
 
-### 4.5 显式匹配置信度与门控
+### 4.5 ��ʽƥ�����Ŷ����ſ�
 
-对每个历史帧/Query Patch：
+��ÿ����ʷ֡/Query Patch��
 
 $$
 \mathrm{conf}_{i,n}=
 \begin{cases}
-\sigma\left(\dfrac{s_{\max}-\tau_{\mathrm{thr}}}{T_{\mathrm{conf}}}\right), & \text{存在有效选中候选},\\
-0, & \text{无有效候选}.
+\sigma\left(\dfrac{s_{\max}-\tau_{\mathrm{thr}}}{T_{\mathrm{conf}}}\right), & \text{������Чѡ�к�ѡ},\\
+0, & \text{����Ч��ѡ}.
 \end{cases}
 $$
 
-通过 Temporal Router 权重聚合得到综合匹配置信度：
+ͨ�� Temporal Router Ȩ�ؾۺϵõ��ۺ�ƥ�����Ŷȣ�
 
 $$
 C_n=\sum_i a_{i,n}\,\mathrm{conf}_{i,n},
 $$
 
-再按与 patch padding 完全一致的裁剪还原规则还原为 Bottleneck 空间尺寸 `[B,1,H_b,W_b]`。门控与最终输出：
+�ٰ��� patch padding ��ȫһ�µĲü���ԭ����ԭΪ Bottleneck �ռ�ߴ� `[B,1,H_b,W_b]`���ſ������������
 
 $$
 g=\sigma\left(\mathrm{Conv}_{1\times1}\left(
@@ -235,51 +235,51 @@ $$
 \boxed{F_{\mathrm{out}}=F+\alpha_k\cdot C\cdot g\odot U}.
 $$
 
-- `alpha_k` 为每个生效 Cascade 独立可学习参数，初始化为 0.01。
-- 置信度只乘一次；不重复乘两次 confidence。
-- 所有历史无效或无可靠候选时，即使输出投影含 bias，也通过逐像素条件严格保证 $F_{\mathrm{out}}=F$。
-- `use_match_confidence=false` 时置信度退化为“该位置是否存在选中候选”的可用性 mask（再经 Router 权重聚合），用于独立验证显式置信度的效果。
+- `alpha_k` Ϊÿ����Ч Cascade ������ѧϰ��������ʼ��Ϊ 0.01��
+- ���Ŷ�ֻ��һ�Σ����ظ������� confidence��
+- ������ʷ��Ч���޿ɿ���ѡʱ����ʹ���ͶӰ�� bias��Ҳͨ�������������ϸ�֤ $F_{\mathrm{out}}=F$��
+- `use_match_confidence=false` ʱ���Ŷ��˻�Ϊ����λ���Ƿ����ѡ�к�ѡ���Ŀ����� mask���پ� Router Ȩ�ؾۺϣ������ڶ�����֤��ʽ���Ŷȵ�Ч����
 
-### 4.6 相似度阈值预热
+### 4.6 ���ƶ���ֵԤ��
 
-配置：`threshold_warmup_enabled: true`、`threshold_warmup_start_ratio: 0.05`、`threshold_warmup_end_ratio: 0.20`、`threshold_warmup_start_threshold: 0.0`。
+���ã�`threshold_warmup_enabled: true`��`threshold_warmup_start_ratio: 0.05`��`threshold_warmup_end_ratio: 0.20`��`threshold_warmup_start_threshold: 0.0`��
 
-训练进度 $p=\mathrm{global\_step}/\mathrm{total\_updates}$：
+ѵ������ $p=\mathrm{global\_step}/\mathrm{total\_updates}$��
 
-- $p\le0.05$：使用 cosine `fixed_topk`（原 Top-3 逻辑），关闭绝对阈值、相对 margin 与显式置信度抑制（`confidence_blend=0`，置信度退化为可用性）。
-- $0.05<p<0.20$：阈值从 `threshold_warmup_start_threshold`（默认 0.0）线性升到目标阈值 0.60，同时置信度混合系数从 0 线性升到 1，逐步启用阈值与置信度机制。
-- $p\ge0.20$：使用目标阈值 0.60 与完整显式置信度。
-- 起始阈值默认 0.0 由余弦相似度范围 $[-1,1]$ 与随机/初期 Q/K 分数集中分布在 0 附近设计，可通过 `threshold_warmup_start_threshold` 覆盖为基于训练集统计的合理值；阈值从不使用测试集确定。
-- `global_step` 保存在 checkpoint 中，resume 后预热进度按同一公式恢复；`model.step(return_diagnostics=True)` 仍返回 `effective_similarity_threshold` 与 `chm_stage` 等诊断字段（fixed_topk 阶段阈值为 `null`，ramp/target 为数值），默认训练日志不再输出这些字段。
-- 训练中的验证与正式推理均明确采用**固定目标阈值策略**（不启用 warmup，不依赖进度）。
-- 仅当 `threshold_warmup_enabled` 且 `selection_mode=adaptive_threshold` 时启用预热；固定 Top-3 配置本身不启用预热。
+- $p\le0.05$��ʹ�� cosine `fixed_topk`��ԭ Top-3 �߼������رվ�����ֵ����� margin ����ʽ���Ŷ����ƣ�`confidence_blend=0`�����Ŷ��˻�Ϊ�����ԣ���
+- $0.05<p<0.20$����ֵ�� `threshold_warmup_start_threshold`��Ĭ�� 0.0����������Ŀ����ֵ 0.60��ͬʱ���ŶȻ��ϵ���� 0 �������� 1����������ֵ�����ŶȻ��ơ�
+- $p\ge0.20$��ʹ��Ŀ����ֵ 0.60 ��������ʽ���Ŷȡ�
+- ��ʼ��ֵĬ�� 0.0 ���������ƶȷ�Χ $[-1,1]$ �����/���� Q/K �������зֲ��� 0 ������ƣ���ͨ�� `threshold_warmup_start_threshold` ����Ϊ����ѵ����ͳ�Ƶĺ���ֵ����ֵ�Ӳ�ʹ�ò��Լ�ȷ����
+- `global_step` ������ checkpoint �У�resume ��Ԥ�Ƚ��Ȱ�ͬһ��ʽ�ָ���`model.step(return_diagnostics=True)` �Է��� `effective_similarity_threshold` �� `chm_stage` ������ֶΣ�fixed_topk �׶���ֵΪ `null`��ramp/target Ϊ��ֵ����Ĭ��ѵ����־���������Щ�ֶΡ�
+- ѵ���е���֤����ʽ��������ȷ����**�̶�Ŀ����ֵ����**�������� warmup�����������ȣ���
+- ���� `threshold_warmup_enabled` �� `selection_mode=adaptive_threshold` ʱ����Ԥ�ȣ��̶� Top-3 ���ñ���������Ԥ�ȡ�
 
-### 4.7 指定 Cascade 使用 CHM
+### 4.7 ָ�� Cascade ʹ�� CHM
 
-`chm_cascade_indices: null` 表示全部 Cascade 使用 CHM；例如 `[0,1,2,3,4,5,6]` 表示前 7 级启用 CHM，后 3 级直接使用当前帧 Bottleneck 特征（不构建对应 CHM 参数）。所有生效 CHM 读取同一份历史快照；每帧最终 CG 完成后只写入一次 FIFO；`model.use_chm=false` 时完全关闭历史计算、CHM 参数与 FIFO 写入。
+`chm_cascade_indices: null` ��ʾȫ�� Cascade ʹ�� CHM������ `[0,1,2,3,4,5,6]` ��ʾǰ 7 ������ CHM���� 3 ��ֱ��ʹ�õ�ǰ֡ Bottleneck ��������������Ӧ CHM ��������������Ч CHM ��ȡͬһ����ʷ���գ�ÿ֡���� CG ��ɺ�ֻд��һ�� FIFO��`model.use_chm=false` ʱ��ȫ�ر���ʷ���㡢CHM ������ FIFO д�롣
 
-### 4.8 显存与性能
+### 4.8 �Դ�������
 
-- 新 Bottleneck 为 1/4 分辨率（默认 64 通道），空间 patch 数约为旧 1/8 分辨率的 4 倍。CHM 仅做局部窗口搜索与向量化 gather/topk/masked softmax，支持按 Query Patch 分块（默认 1024），避免全局注意力矩阵与不必要特征复制。
-- 训练默认关闭诊断（`trainer.debug_logging=false`）：eager 路径以 `return_diagnostics=False` 调用 `model.step`，CUDA Graph 路径跳过诊断统计计算与累积，避免额外的 GPU 同步；开启 `trainer.debug_logging=true` 时才计算并写入 `debug_metrics.jsonl`；训练日志不保存完整 attention matrix。
-- 可选训练 AMP：`trainer.amp=true`（默认 false），U-Net 使用 autocast，CHM 数值计算、复数转换与 CG 保持 float32/complex64。
-- 进一步性能优化（默认启用）：`trainer.compile=true` 时对满足尺寸阈值的 CUDA 训练形状（`H*W >= 65536`，按帧数选取最多 3 个常见 `(C,H,W)`，总像素预算 `3*448*256`）使用 **CUDA Graph 捕获整帧训练步骤**（单帧 B=1 的 SENSE、10 Cascade 的 Encoder/CHM/Decoder/CG、历史特征编码、损失与反向传播一并捕获；每帧一次前向回放 + 一次反向回放，历史 FIFO 在反向入队后更新，数值检查 `check=False` 不做主机同步）。阶段由固定 Top-K 切换到自适应阈值时释放旧图并按新选择模式重新捕获；形状过小、AMP、`grad_diag_interval>0`、`compile=false` 或捕获失败时自动回退原 eager 路径。验证/评价/推理（`_validate`、`evaluate_streaming_chm.py`、`infer_streaming_chm.py`，含 `bypass_chm` / `wrong_history`）捕获仅前向的 CUDA Graph，逐帧输出与 eager 完全一致。此外：训练/验证数据加载使用后台线程预取 HDF5 与 GRO 掩码并 pinned 异步拷贝；偶数 H/W 的 SENSE 使用相位折叠等价中心化 FFT 路径；CG 使用实/虚交错视图并对数学校验提供 `check=False` 延迟检查；SSIM 7×7 均匀核按 dtype/device 缓存且不再在捕获期间构造主机张量；`estimate_sens_from_kspace` 仅在 `verbose=True` 时统计 ACS 覆盖率；默认 `patch_chunk_size=1024`。可通过 `--set trainer.compile=false` 关闭 CUDA Graph 加速或减小 `patch_chunk_size` 以适配小显存。
+- �� Bottleneck Ϊ 1/4 �ֱ��ʣ�Ĭ�� 64 ͨ�������ռ� patch ��ԼΪ�� 1/8 �ֱ��ʵ� 4 ����CHM �����ֲ����������������� gather/topk/masked softmax��֧�ְ� Query Patch �ֿ飨Ĭ�� 1024��������ȫ��ע���������벻��Ҫ�������ơ�
+- ѵ��Ĭ�Ϲر���ϣ�`trainer.debug_logging=false`����eager ·���� `return_diagnostics=False` ���� `model.step`��CUDA Graph ·���������ͳ�Ƽ������ۻ����������� GPU ͬ�������� `trainer.debug_logging=true` ʱ�ż��㲢д�� `debug_metrics.jsonl`��ѵ����־���������� attention matrix��
+- ��ѡѵ�� AMP��`trainer.amp=true`��Ĭ�� false����U-Net ʹ�� autocast��CHM ��ֵ���㡢����ת���� CG ���� float32/complex64��
+- ��һ�������Ż���Ĭ�����ã���`trainer.compile=true` ʱ������ߴ���ֵ�� CUDA ѵ����״��`H*W >= 65536`����֡��ѡȡ��� 3 ������ `(C,H,W)`��������Ԥ�� `3*448*256`��ʹ�� **CUDA Graph ������֡ѵ������**����֡ B=1 �� SENSE��10 Cascade �� Encoder/CHM/Decoder/CG����ʷ�������롢��ʧ�뷴�򴫲�һ������ÿ֡һ��ǰ��ط� + һ�η���طţ���ʷ FIFO �ڷ�����Ӻ���£���ֵ��� `check=False` ��������ͬ�������׶��ɹ̶� Top-K �л�������Ӧ��ֵʱ�ͷž�ͼ������ѡ��ģʽ���²�����״��С��AMP��`grad_diag_interval>0`��`compile=false` �򲶻�ʧ��ʱ�Զ�����ԭ eager ·������֤/����/������`_validate`��`evaluate_streaming_chm.py`��`infer_streaming_chm.py`���� `bypass_chm` / `wrong_history`�������ǰ��� CUDA Graph����֡����� eager ��ȫһ�¡����⣺ѵ��/��֤���ݼ���ʹ�ú�̨�߳�Ԥȡ HDF5 �� GRO ���벢 pinned �첽������ż�� H/W �� SENSE ʹ����λ�۵��ȼ����Ļ� FFT ·����CG ʹ��ʵ/�齻����ͼ������ѧУ���ṩ `check=False` �ӳټ�飻SSIM 7��7 ���Ⱥ˰� dtype/device �����Ҳ����ڲ����ڼ乹������������`estimate_sens_from_kspace` ���� `verbose=True` ʱͳ�� ACS �����ʣ�Ĭ�� `patch_chunk_size=1024`����ͨ�� `--set trainer.compile=false` �ر� CUDA Graph ���ٻ��С `patch_chunk_size` ������С�Դ档
 
-## 5. 历史 FIFO 与接口
+## 5. ��ʷ FIFO ��ӿ�
 
 ```python
-# 示意接口（实际沿用项目既有签名）
-A, AH = build_sense_operators(mask_t, sens_t)  # 项目内通过 sense_forward/sense_adjoint 实现
+# ʾ��ӿڣ�ʵ��������Ŀ����ǩ����
+A, AH = build_sense_operators(mask_t, sens_t)  # ��Ŀ��ͨ�� sense_forward/sense_adjoint ʵ��
 ahy = AH(y_t)
 scale = ahy.abs().square().mean((-2, -1), keepdim=True).sqrt().clamp_min(1e-6).detach()
 x = ahy
 for k in range(num_cascades):
-    inp = stack([(x/scale).real, (x/scale).imag], dim=1)  # magnitude 模式为 |x|/scale
+    inp = stack([(x/scale).real, (x/scale).imag], dim=1)  # magnitude ģʽΪ |x|/scale
     feat, skips = shared_encoder(inp)
     if use_chm and k in active_chm_cascades and history_exists:
         feat = chm[k](feat, history_slots, schedule=...)
     delta = decoders[k](feat, skips)
-    z = x + complex(delta[:, 0], delta[:, 1]) * scale  # magnitude 模式做非负+相位保持
+    z = x + complex(delta[:, 0], delta[:, 1]) * scale  # magnitude ģʽ���Ǹ�+��λ����
     x = complex_cg(lambda v: AH(A(v)) + 0.1*v, ahy + 0.1*z, x0=z, steps=5)
 if use_chm and valid:
     with torch.no_grad():
@@ -289,11 +289,11 @@ if use_chm and valid:
 return x, state
 ```
 
-`step(y_t, mask_t, sens_t, state, frame_id, valid, sequence_id, return_diagnostics=False, warmup_progress=None, bypass_chm=False, history_lag=0)` 返回复数 `[B,H,W]` 与新状态；`forward_sequence` 顺序调用 `step`，返回 `[B,T,H,W]`，不把 T 合并进 batch。FIFO 仅保留成功重建的有效帧（最终 CG 特征的 detach 副本），各 batch 样本独立，切换 `sequence_id` 清空对应样本历史，无效帧不入队，严格因果。
+`step(y_t, mask_t, sens_t, state, frame_id, valid, sequence_id, return_diagnostics=False, warmup_progress=None, bypass_chm=False, history_lag=0)` ���ظ��� `[B,H,W]` ����״̬��`forward_sequence` ˳����� `step`������ `[B,T,H,W]`������ T �ϲ��� batch��FIFO �������ɹ��ؽ�����Ч֡������ CG ������ detach ���������� batch �����������л� `sequence_id` ��ն�Ӧ������ʷ����Ч֡����ӣ��ϸ������
 
-## 6. 损失函数
+## 6. ��ʧ����
 
-令有效帧集合为 $\Omega$，预测与 GT 均除以该帧 GT 最大值（下限 epsilon）得到 $p_t,g_t$；GT 尺度仅用于监督与评价。
+����Ч֡����Ϊ $\Omega$��Ԥ���� GT �����Ը�֡ GT ���ֵ������ epsilon���õ� $p_t,g_t$��GT �߶Ƚ����ڼල�����ۡ�
 
 $$
 \mathcal L_{L1}=\frac1{|\Omega|}\sum_{t\in\Omega}\mathrm{mean}|p_t-g_t|
@@ -313,29 +313,29 @@ $$
 \boxed{\mathcal L=0.8\mathcal L_{L1}+0.2\mathcal L_{SSIM}+\lambda_{dc}\mathcal L_{DC}+\lambda_{grad}\mathcal L_{grad}}.
 $$
 
-- 默认 `trainer.l1_weight=0.8`、`ssim_weight=0.2`、`lambda_dc=1.0`、`lambda_grad=0.0`；推荐 Gradient Loss 实验使用 `lambda_grad=0.05`。
-- DC Loss 保持原有定义，在原始物理尺度计算且保留梯度；只调整训练损失中的 `trainer.lambda_dc`，CG 内部固定正则化系数仍为 0.1。
-- SSIM 使用可微 7×7 uniform window、data_range=1；小图像明确拒绝。
-- `L1`、`SSIM`、`PSNR` 计算定义与评价协议保持不变；GT 始终是幅度标签，L1/SSIM 在 `abs(pred_complex)` 与 GT 之间计算，不构造不存在的复数 GT。
-- `kspace_residual = sum_valid ||A_t x_t - y_t||^2 / (sum_valid ||y_t||^2 + eps)` 为全局能量加权诊断，与逐帧 DC Loss 分开报告。
+- Ĭ�� `trainer.l1_weight=0.8`��`ssim_weight=0.2`��`lambda_dc=1.0`��`lambda_grad=0.0`���Ƽ� Gradient Loss ʵ��ʹ�� `lambda_grad=0.05`��
+- DC Loss ����ԭ�ж��壬��ԭʼ�����߶ȼ����ұ����ݶȣ�ֻ����ѵ����ʧ�е� `trainer.lambda_dc`��CG �ڲ��̶�����ϵ����Ϊ 0.1��
+- SSIM ʹ�ÿ�΢ 7��7 uniform window��data_range=1��Сͼ����ȷ�ܾ���
+- `L1`��`SSIM`��`PSNR` ���㶨��������Э�鱣�ֲ��䣻GT ʼ���Ƿ��ȱ�ǩ��L1/SSIM �� `abs(pred_complex)` �� GT ֮����㣬�����첻���ڵĸ��� GT��
+- `kspace_residual = sum_valid ||A_t x_t - y_t||^2 / (sum_valid ||y_t||^2 + eps)` Ϊȫ��������Ȩ��ϣ�����֡ DC Loss �ֿ����档
 
-## 7. 配置参数
+## 7. ���ò���
 
-唯一默认配置为 `configs/streaming_chm.yaml`（与 `MODEL_DEFAULTS`/`TRAINER_DEFAULTS` 完全一致）。下表为新/变更参数语义（其余数据与训练字段沿用现有解析器）：
+ΨһĬ������Ϊ `configs/streaming_chm.yaml`���� `MODEL_DEFAULTS`/`TRAINER_DEFAULTS` ��ȫһ�£����±�Ϊ��/����������壨����������ѵ���ֶ��������н���������
 
-| 参数 | 默认值 |
+| ���� | Ĭ��ֵ |
 |---|---|
 | num_cascades / cg_iterations | 10 / 5 |
-| CG lambda | 固定 0.1（非训练参数） |
-| image_representation | `complex_ri`（可选 `magnitude`） |
+| CG lambda | �̶� 0.1����ѵ�������� |
+| image_representation | `complex_ri`����ѡ `magnitude`�� |
 | encoder_channels / num_pool_layers | `[16, 32, 64]` / 2 |
-| input_channels / output_channels | 2 / 2（`complex_ri`）；`magnitude` 必须 1/1 |
-| normalization / activation | `groupnorm` / `silu`（可选 `instancenorm` / `leakyrelu`） |
-| chm_cascade_indices | `null`（全部） |
+| input_channels / output_channels | 2 / 2��`complex_ri`����`magnitude` ���� 1/1 |
+| normalization / activation | `groupnorm` / `silu`����ѡ `instancenorm` / `leakyrelu`�� |
+| chm_cascade_indices | `null`��ȫ���� |
 | history_length / patch_size / search_window | 2 / 3 / 5 |
 | topk / max_candidates | 3 / 4 |
-| similarity_type | `cosine`（可选 `scaled_dot_product`） |
-| selection_mode | `adaptive_threshold`（可选 `fixed_topk`） |
+| similarity_type | `cosine`����ѡ `scaled_dot_product`�� |
+| selection_mode | `adaptive_threshold`����ѡ `fixed_topk`�� |
 | similarity_threshold / relative_margin | 0.60 / 0.10 |
 | temperature / confidence_temperature | 0.10 / 0.10 |
 | use_match_confidence | `true` |
@@ -343,26 +343,28 @@ $$
 | threshold_warmup_enabled | `true` |
 | threshold_warmup_start_ratio / end_ratio | 0.05 / 0.20 |
 | threshold_warmup_start_threshold | 0.0 |
-| patch_chunk_size | 1024（`null` 关闭分块） |
+| patch_chunk_size | 1024��`null` �رշֿ飩 |
 | use_local_align / use_temporal_router / use_gate | `true` / `true` / `true` |
-| fft_norm / sampling_type | `ortho` / `gro` |
+| fft_norm / sampling_type | `ortho` / `gro_acs`��ʵ��Ƿ������ `data.sampling_mode` ���ƣ� |
 | l1_weight / ssim_weight | 0.8 / 0.2 |
 | lambda_dc / lambda_grad | 1.0 / 0.0 |
 | epochs / optimizer / lr / min_lr / weight_decay | 150 / AdamW / 3e-4 / 1e-6 / 1e-4 |
 | warmup_fraction / scheduler / grad_clip | 0.05 / cosine / 1.0 |
-| amp / compile / grad_diag_interval | `false` / `true` / 0（0 关闭低频共享梯度诊断；`compile` 启用整帧训练/推理 CUDA Graph 加速，小尺寸/AMP/`grad_diag_interval>0` 自动回退 eager） |
-| debug_logging | `false`（默认仅输出精简 epoch 日志；设为 `true` 时额外写入 `debug_metrics.jsonl`） |
+| amp / compile / grad_diag_interval | `false` / `true` / 0��0 �رյ�Ƶ�����ݶ���ϣ�`compile` ������֡ѵ��/���� CUDA Graph ���٣�С�ߴ�/AMP/`grad_diag_interval>0` �Զ����� eager�� |
+| debug_logging | `false`��Ĭ�Ͻ�������� epoch ��־����Ϊ `true` ʱ����д�� `debug_metrics.jsonl`�� |
 | seed / device / output_dir | 42 / cuda / `runs/streaming_chm` |
 | data.root / split_manifest / acceleration | `../data` / `splits/split_manifest.json` / 8 |
 | calib_lines / sens_smooth_sigma / sens_eps | 16 / 2.0 / 1e-6 |
 
-数据加载方式、8:1:1 划分清单、GRO 采样预算、本地 `gro.py` 与敏感性图估计逻辑未改变；GRO 掩码在数据出口严格二值化为 `{0.0,1.0}`，诊断报告实际加速率 `total_lines / sampled_lines`（默认 R=8 时为 8.0000）。若当前检出中数据位于仓库内 `./data`，运行命令时追加 `--data-root data` 即可（未改变默认配置语义）。
+Ĭ��Ƿ����ģʽΪ `data.sampling_mode: gro_acs`��ÿ֡����λ���뷽��̶��ɼ����� `acs_lines=16` �� ACS���ٴ� ACS �� GRO ��ѡ�о���ѡȡ�����ߡ���Ԥ���ϸ�Ϊ `round(W / acceleration)`��Ĭ�� W=256��R=8 ʱÿ֡ǡΪ 32 ����ACS=16 ������Χ GRO=16 ���������� `{0,1}`��`calib_lines` ����������ͼʹ�õ�����У׼���ڣ�Ĭ�� 16���� gro_acs ģʽҪ���������� `acs_lines`��׼����ѵ��Ԥȡ����顢��������������ȡͬһ���á�
 
-## 8. 训练日志、评价指标与诊断
+�� `data.sampling_mode` ��Ϊ `gro` ������־ɵĴ� GRO �����߼���`configs/ablation/` ���������� YAML ��ʽ������ģʽ���Ա���ʷ����ɱȡ�ACS-GRO ֻ�õ�ǰ֡ʵ�ʹ۲⵽�� k-space ����������ͼ����������� k-space ����δ�������ݡ���������ֱ𱨸�ʵ���ܼ����ʡ�ÿ֡����������ACS �����ʺ���Χ��������������ǰ���������λ�ڲֿ��� `./data`����������ʱ׷�� `--data-root data` ���ɡ�
 
-### 8.1 训练日志与调试日志
+## 8. ѵ����־������ָ�������
 
-默认每个 epoch 在终端输出三行，并向 `metrics.jsonl` 写入一条合法 JSON（JSONL 保留原始数值精度，仅终端做小数位格式化）：
+### 8.1 ѵ����־�������־
+
+Ĭ��ÿ�� epoch ���ն�������У����� `metrics.jsonl` д��һ���Ϸ� JSON��JSONL ����ԭʼ��ֵ���ȣ����ն���С��λ��ʽ������
 
 ```text
 Epoch [002/150] | LR: 8.00e-05 | Time: 146.06s
@@ -370,72 +372,72 @@ Train | Loss: 0.114613 | L1: 0.050294 | SSIM-L: 0.367814 | DC: 0.008151
 Val   | Loss: 0.099813 | PSNR: 21.682 | SSIM: 0.6803 | NRMSE: 0.4655 | KRes: 4.856e-03
 ```
 
-- 默认 epoch 字段：`epoch`、`lr`、`train_l1_loss`、`train_ssim_loss`、`train_dc_loss`、`train_total_loss`、`val_total_loss`、`val_psnr`、`val_ssim`、`val_nrmse`、`val_kspace_residual`、`epoch_seconds`。PSNR 保留 3 位小数、SSIM/NRMSE 保留 4 位小数、Loss 保留 6 位小数，LR 与 k-space residual 使用科学计数法。
-- 固定的数据划分、模型、优化器、scheduler 与损失配置只在训练开始时输出一次；产生新的最佳 PSNR/SSIM checkpoint 时额外输出一条 `[best]` 提示。`global_step`、`best_psnr`、`best_ssim`、optimizer/scheduler 状态与 `rng_state` 仍完整保存于 checkpoint（`metrics` 字段为该 epoch 的精简记录）。
-- 旧版 `metrics.jsonl` 的 `type`、`global_step`、`lr_next`、`train_frames`、`train_volumes`、`train_kspace_residual`、梯度统计、`gate_alpha`、`scheduler`、`best_psnr`、`best_ssim`、`val_mag_l1*`、`val_l1_loss`、`val_ssim_loss`、`val_dc_loss` 及逐 volume/逐 Cascade 明细不再默认输出；`log_every`/`log_volumes` 配置键已移除（旧配置/旧 checkpoint 中的这两个键在校验时被忽略，以保证 resume 兼容）。
-- `trainer.debug_logging`（默认 `false`）：开启后额外写入独立文件 `debug_metrics.jsonl`，每 epoch 一条，字段为 `epoch`、`global_step`、`train_grad_norm_mean`、`train_grad_norm_max`、`train_grad_clip_scale_mean`、`gate_alpha`、`gate_mean`（无 CHM 时为 `null`，`gate_alpha` 为 `[]`）、`lr_next`；当 `trainer.grad_diag_interval > 0` 时额外写入 `shared_grad_norm_image`、`shared_grad_norm_dc`。`train_grad_clip_scale_mean` 是梯度裁剪缩放系数的 epoch 均值（未触发裁剪时为 1.0），不是触发裁剪的步数比例。
-- 调试信息不会混入终端默认输出或 `metrics.jsonl`；关闭 `debug_logging` 时跳过仅用于调试的额外统计计算与 GPU 同步（如读取逐 Cascade `alpha`、`return_diagnostics`、CUDA Graph 诊断累积）。
-- 可选低频共享编码器梯度诊断：`trainer.grad_diag_interval > 0` 且 `trainer.debug_logging=true` 时，每隔 N 个 optimizer step 在带历史帧上分别计算图像损失项与 DC Loss 在共享 `encoder.*` 参数上的梯度范数（默认 0 关闭）。
+- Ĭ�� epoch �ֶΣ�`epoch`��`lr`��`train_l1_loss`��`train_ssim_loss`��`train_dc_loss`��`train_total_loss`��`val_total_loss`��`val_psnr`��`val_ssim`��`val_nrmse`��`val_kspace_residual`��`epoch_seconds`��PSNR ���� 3 λС����SSIM/NRMSE ���� 4 λС����Loss ���� 6 λС����LR �� k-space residual ʹ�ÿ�ѧ��������
+- �̶������ݻ��֡�ģ�͡��Ż�����scheduler ����ʧ����ֻ��ѵ����ʼʱ���һ�Σ������µ���� PSNR/SSIM checkpoint ʱ�������һ�� `[best]` ��ʾ��`global_step`��`best_psnr`��`best_ssim`��optimizer/scheduler ״̬�� `rng_state` ������������ checkpoint��`metrics` �ֶ�Ϊ�� epoch �ľ����¼����
+- �ɰ� `metrics.jsonl` �� `type`��`global_step`��`lr_next`��`train_frames`��`train_volumes`��`train_kspace_residual`���ݶ�ͳ�ơ�`gate_alpha`��`scheduler`��`best_psnr`��`best_ssim`��`val_mag_l1*`��`val_l1_loss`��`val_ssim_loss`��`val_dc_loss` ���� volume/�� Cascade ��ϸ����Ĭ�������`log_every`/`log_volumes` ���ü����Ƴ���������/�� checkpoint �е�����������У��ʱ�����ԣ��Ա�֤ resume ���ݣ���
+- `trainer.debug_logging`��Ĭ�� `false`�������������д������ļ� `debug_metrics.jsonl`��ÿ epoch һ�����ֶ�Ϊ `epoch`��`global_step`��`train_grad_norm_mean`��`train_grad_norm_max`��`train_grad_clip_scale_mean`��`gate_alpha`��`gate_mean`���� CHM ʱΪ `null`��`gate_alpha` Ϊ `[]`����`lr_next`���� `trainer.grad_diag_interval > 0` ʱ����д�� `shared_grad_norm_image`��`shared_grad_norm_dc`��`train_grad_clip_scale_mean` ���ݶȲü�����ϵ���� epoch ��ֵ��δ�����ü�ʱΪ 1.0�������Ǵ����ü��Ĳ���������
+- ������Ϣ��������ն�Ĭ������� `metrics.jsonl`���ر� `debug_logging` ʱ���������ڵ��ԵĶ���ͳ�Ƽ����� GPU ͬ�������ȡ�� Cascade `alpha`��`return_diagnostics`��CUDA Graph ����ۻ�����
+- ��ѡ��Ƶ�����������ݶ���ϣ�`trainer.grad_diag_interval > 0` �� `trainer.debug_logging=true` ʱ��ÿ�� N �� optimizer step �ڴ���ʷ֡�Ϸֱ����ͼ����ʧ���� DC Loss �ڹ��� `encoder.*` �����ϵ��ݶȷ�����Ĭ�� 0 �رգ���
 
-### 8.2 评价指标
+### 8.2 ����ָ��
 
-保留 `mag_l1`、`PSNR`、`SSIM`、`NRMSE`、`kspace_residual`、参数量、峰值显存、首帧延迟、稳态延迟、平均单帧推理时间；新增：
+���� `mag_l1`��`PSNR`��`SSIM`��`NRMSE`��`kspace_residual`������������ֵ�Դ桢��֡�ӳ١���̬�ӳ١�ƽ����֡����ʱ�䣻������
 
-- **NMSE**：$\mathrm{NMSE}=\sum(p-g)^2/(\sum g^2+\epsilon)$；现有 `nrmse` 保留为 $\sqrt{\mathrm{NMSE}}$。
-- **Gradient MAE**：物理幅度单位下的 `0.5*(mean|dx(pred)-dx(gt)| + mean|dy(pred)-dy(gt)|)`。
-- **HFEN**：统一 LoG 滤波器：`kernel_size=15`、`sigma=1.5`、`normalization='zero_mean_l1'`（核零均值、L1 归一化）、zero padding；按每帧 GT 最大值归一化后计算 `||LoG(pred)-LoG(gt)||_2 / (||LoG(gt)||_2 + eps)`。滤波器参数记录在评价 JSON 的 `metric_definitions.hfen_log_filter` 中。
+- **NMSE**��$\mathrm{NMSE}=\sum(p-g)^2/(\sum g^2+\epsilon)$������ `nrmse` ����Ϊ $\sqrt{\mathrm{NMSE}}$��
+- **Gradient MAE**���������ȵ�λ�µ� `0.5*(mean|dx(pred)-dx(gt)| + mean|dy(pred)-dy(gt)|)`��
+- **HFEN**��ͳһ LoG �˲�����`kernel_size=15`��`sigma=1.5`��`normalization='zero_mean_l1'`�������ֵ��L1 ��һ������zero padding����ÿ֡ GT ���ֵ��һ������� `||LoG(pred)-LoG(gt)||_2 / (||LoG(gt)||_2 + eps)`���˲���������¼������ JSON �� `metric_definitions.hfen_log_filter` �С�
 
-评价 JSON 新增 `metrics_first_frame`（每个序列首帧）、`metrics_with_history`（实际可用历史帧）、`metrics_no_history`（无可用历史帧）分组汇总，并记录 `history_mode` / `offline_diagnostic`；每 volume 记录 `history_frames`。计时口径与旧版一致：eval + inference_mode、预热后重置 FIFO、CUDA 使用 events、CPU 使用 perf_counter，计时完整 `model.step`（含 SENSE/CG/全部 Cascade/CHM/FIFO），不含 I/O、mask/sens 预处理、指标计算与保存。测试阶段终端默认仅输出整个测试集的一行汇总：`[summary] mag_l1=... psnr=... ssim=... nrmse=... kspace_residual=... avg_frame_inference_ms=... first_frame_latency_ms=... steady_state_latency_ms=... peak_memory_mb=... num_parameters=...`，不再逐 volume 打印 `[eval]` 行或完整 JSON；`--output` 文件仍保留完整汇总、分组指标与 `per_volume` 明细。
+���� JSON ���� `metrics_first_frame`��ÿ��������֡����`metrics_with_history`��ʵ�ʿ�����ʷ֡����`metrics_no_history`���޿�����ʷ֡��������ܣ�����¼ `history_mode` / `offline_diagnostic`��ÿ volume ��¼ `history_frames`����ʱ�ھ���ɰ�һ�£�eval + inference_mode��Ԥ�Ⱥ����� FIFO��CUDA ʹ�� events��CPU ʹ�� perf_counter����ʱ���� `model.step`���� SENSE/CG/ȫ�� Cascade/CHM/FIFO�������� I/O��mask/sens Ԥ������ָ������뱣�档���Խ׶��ն�Ĭ�Ͻ�����������Լ���һ�л��ܣ�`[summary] mag_l1=... psnr=... ssim=... nrmse=... kspace_residual=... avg_frame_inference_ms=... first_frame_latency_ms=... steady_state_latency_ms=... peak_memory_mb=... num_parameters=...`�������� volume ��ӡ `[eval]` �л����� JSON��`--output` �ļ��Ա����������ܡ�����ָ���� `per_volume` ��ϸ��
 
-### 8.3 推理诊断模式
+### 8.3 �������ģʽ
 
-`evaluate_streaming_chm.py` / `infer_streaming_chm.py` 新增 `--history-mode`：
+`evaluate_streaming_chm.py` / `infer_streaming_chm.py` ���� `--history-mode`��
 
-1. `normal`（默认）：正式因果 FIFO 历史；官方评价。
-2. `bypass_chm`：同一 checkpoint 强制旁路所有 CHM 注入与历史写入（保留相同权重与 Encoder/Decoder）。
-3. `wrong_history`：离线负对照，使用“过期的过去历史”（跳过最新 1 个已完成帧，使用严格更早的过去帧）；只在独立 FIFO 状态运行，不使用未来帧，不污染正式评价状态（`offline_diagnostic=true`，建议使用独立 `--output` 文件）。
+1. `normal`��Ĭ�ϣ�����ʽ��� FIFO ��ʷ���ٷ����ۡ�
+2. `bypass_chm`��ͬһ checkpoint ǿ����·���� CHM ע������ʷд�루������ͬȨ���� Encoder/Decoder����
+3. `wrong_history`�����߸����գ�ʹ�á����ڵĹ�ȥ��ʷ������������ 1 �������֡��ʹ���ϸ����Ĺ�ȥ֡����ֻ�ڶ��� FIFO ״̬���У���ʹ��δ��֡������Ⱦ��ʽ����״̬��`offline_diagnostic=true`������ʹ�ö��� `--output` �ļ�����
 
-## 9. 入口、消融配置与运行命令
+## 9. ��ڡ�������������������
 
-保留原有五个入口（`prepare_streaming_chm.py`、`check_streaming_chm.py`、`train_streaming_chm.py`、`evaluate_streaming_chm.py`、`infer_streaming_chm.py`）。
+����ԭ�������ڣ�`prepare_streaming_chm.py`��`check_streaming_chm.py`��`train_streaming_chm.py`��`evaluate_streaming_chm.py`��`infer_streaming_chm.py`����
 
 ```bash
-# 默认新配置：准备/检查/训练/续训/评价/推理
+# Ĭ�������ã�׼��/���/ѵ��/��ѵ/����/����
 python prepare_streaming_chm.py --config configs/streaming_chm.yaml
 python check_streaming_chm.py --config configs/streaming_chm.yaml --device cuda
 python train_streaming_chm.py --config configs/streaming_chm.yaml --device cuda
 python train_streaming_chm.py --config configs/streaming_chm.yaml --resume runs/streaming_chm/checkpoints/last.pt --device cuda
 python evaluate_streaming_chm.py --checkpoint runs/streaming_chm/checkpoints/best_psnr.pt --split test --device cuda --output runs/streaming_chm/test_metrics.json
 python infer_streaming_chm.py --checkpoint runs/streaming_chm/checkpoints/best_psnr.pt --split test --device cuda --save-preds runs/streaming_chm/infer_preds --output runs/streaming_chm/infer_metrics.json
-# 可选：AMP 训练 / 低频共享梯度诊断
+# ��ѡ��AMP ѵ�� / ��Ƶ�����ݶ����
 python train_streaming_chm.py --config configs/streaming_chm.yaml --device cuda --set trainer.amp=true
 python train_streaming_chm.py --config configs/streaming_chm.yaml --device cuda --set trainer.grad_diag_interval=50
-# 历史诊断模式（同一 checkpoint，输出到独立文件）
+# ��ʷ���ģʽ��ͬһ checkpoint������������ļ���
 python evaluate_streaming_chm.py --checkpoint runs/streaming_chm/checkpoints/best_psnr.pt --split test --device cuda --history-mode bypass_chm --output runs/streaming_chm/diag_bypass.json
 python evaluate_streaming_chm.py --checkpoint runs/streaming_chm/checkpoints/best_psnr.pt --split test --device cuda --history-mode wrong_history --output runs/streaming_chm/diag_wrong_history.json
 ```
 
-### 9.1 消融实验 YAML
+### 9.1 ����ʵ�� YAML
 
-`configs/ablation/` 下为 12 个可直接运行的完整 YAML（输出目录均在 `runs/ablation/` 下各自独立，不覆盖 `exp02_150ep`/`exp03_no_chm_150ep`）；所有配置共享相同数据划分、GRO 采样器/掩码种子、训练预算（150 epoch、AdamW、lr 3e-4、weight_decay 1e-4、grad_clip 1.0、l1=0.8、ssim=0.2、seed=42）和评价协议：
+`configs/ablation/` ��Ϊ 12 ����ֱ�����е����� YAML�����Ŀ¼���� `runs/ablation/` �¸��Զ����������� `exp02_150ep`/`exp03_no_chm_150ep`�����������ù�����ͬ���ݻ��֡�GRO ������/�������ӡ�ѵ��Ԥ�㣨150 epoch��AdamW��lr 3e-4��weight_decay 1e-4��grad_clip 1.0��l1=0.8��ssim=0.2��seed=42��������Э�飺
 
-| 实验 | 配置 | 说明 |
+| ʵ�� | ���� | ˵�� |
 |---|---|---|
-| A0 | `A0_magnitude_legacy_unet_no_chm_dc0.1.yaml` | magnitude + 原 [16,24,32,48] U-Net + no CHM + DC=0.1 |
-| A1 | `A1_magnitude_legacy_unet_top3_chm_dc0.1.yaml` | magnitude + 原 U-Net + 原 Top-3 CHM（scaled dot, fixed_topk, 无显式置信度）+ DC=0.1 |
-| A2 | `A2_complex_legacy_unet_no_chm_dc0.1.yaml` | complex_ri + 原 U-Net + no CHM + DC=0.1 |
+| A0 | `A0_magnitude_legacy_unet_no_chm_dc0.1.yaml` | magnitude + ԭ [16,24,32,48] U-Net + no CHM + DC=0.1 |
+| A1 | `A1_magnitude_legacy_unet_top3_chm_dc0.1.yaml` | magnitude + ԭ U-Net + ԭ Top-3 CHM��scaled dot, fixed_topk, ����ʽ���Ŷȣ�+ DC=0.1 |
+| A2 | `A2_complex_legacy_unet_no_chm_dc0.1.yaml` | complex_ri + ԭ U-Net + no CHM + DC=0.1 |
 | A3 | `A3_complex_new_unet_no_chm_dc0.1.yaml` | complex_ri + [16,32,64] + no CHM + DC=0.1 |
-| A4 | `A4_complex_new_unet_top3_chm_dc0.1.yaml` | complex_ri + [16,32,64] + 原 Top-3 CHM + DC=0.1 |
+| A4 | `A4_complex_new_unet_top3_chm_dc0.1.yaml` | complex_ri + [16,32,64] + ԭ Top-3 CHM + DC=0.1 |
 | B2 | `B2_complex_new_unet_cosine_top3_dc0.1.yaml` | complex_ri + [16,32,64] + Cosine Top3 + DC=0.1 |
-| B3 | `B3_complex_new_unet_adaptive_no_conf_dc0.1.yaml` | complex_ri + [16,32,64] + Adaptive Threshold（`use_match_confidence=false`）+ DC=0.1 |
+| B3 | `B3_complex_new_unet_adaptive_no_conf_dc0.1.yaml` | complex_ri + [16,32,64] + Adaptive Threshold��`use_match_confidence=false`��+ DC=0.1 |
 | B4 | `B4_complex_new_unet_adaptive_conf_dc0.1.yaml` | complex_ri + [16,32,64] + Adaptive Threshold + Match Confidence + DC=0.1 |
-| B5 | `B5_b4_first7_chm_dc0.1.yaml` | B4 仅前 7 个 Cascade 使用 CHM（`chm_cascade_indices=[0..6]`） |
+| B5 | `B5_b4_first7_chm_dc0.1.yaml` | B4 ��ǰ 7 �� Cascade ʹ�� CHM��`chm_cascade_indices=[0..6]`�� |
 | C1 | `C1_b4_dc0.5.yaml` | B4 + DC=0.5 |
-| C2 | `C2_b4_dc1.0.yaml` | B4 + DC=1.0（默认配置的 DC 部分） |
+| C2 | `C2_b4_dc1.0.yaml` | B4 + DC=1.0��Ĭ�����õ� DC ���֣� |
 | C3 | `C3_b4_dc1.0_grad0.05.yaml` | B4 + DC=1.0 + Gradient Loss=0.05 |
 
 ```bash
-# 每组消融的完整运行命令（逐组执行；如数据在 ./data 追加 --data-root data）
+# ÿ�����ڵ����������������ִ�У��������� ./data ׷�� --data-root data��
 python train_streaming_chm.py --config configs/ablation/A0_magnitude_legacy_unet_no_chm_dc0.1.yaml --device cuda
 python train_streaming_chm.py --config configs/ablation/A1_magnitude_legacy_unet_top3_chm_dc0.1.yaml --device cuda
 python train_streaming_chm.py --config configs/ablation/A2_complex_legacy_unet_no_chm_dc0.1.yaml --device cuda
@@ -449,64 +451,64 @@ python train_streaming_chm.py --config configs/ablation/C1_b4_dc0.5.yaml --devic
 python train_streaming_chm.py --config configs/ablation/C2_b4_dc1.0.yaml --device cuda
 python train_streaming_chm.py --config configs/ablation/C3_b4_dc1.0_grad0.05.yaml --device cuda
 
-# 统一评价协议示例（每个实验目录分别评价）
+# ͳһ����Э��ʾ����ÿ��ʵ��Ŀ¼�ֱ����ۣ�
 python evaluate_streaming_chm.py --checkpoint runs/ablation/B4_complex_new_unet_adaptive_conf_dc0.1/checkpoints/best_psnr.pt --split test --device cuda --output runs/ablation/B4_complex_new_unet_adaptive_conf_dc0.1/test_metrics.json
 ```
 
-也可通过 `--set` 覆盖任意配置，例如：
+Ҳ��ͨ�� `--set` �����������ã����磺
 
 ```bash
 python train_streaming_chm.py --device cuda --set model.use_chm=false --set model.image_representation=magnitude --set model.input_channels=1 --set model.output_channels=1 --set model.encoder_channels=[16,24,32,48] --set model.num_pool_layers=3 --output-dir runs/quick_ablation
 ```
 
-## 10. Checkpoint 兼容性与历史实验核对
+## 10. Checkpoint ����������ʷʵ��˶�
 
-### 10.1 新旧 checkpoint
+### 10.1 �¾� checkpoint
 
-- 当前 checkpoint 格式升级为 `streaming_chm_v3`，保存 `model`、`optimizer`、`scheduler`、`epoch`、`global_step`、`config`、`best_metrics`、`rng_state`、`metrics`；resume 校验 model 配置完全一致并严格加载 `state_dict`，支持恢复 epoch/global_step/LR 调度与阈值预热进度（由 `global_step/total_updates` 计算）。
-- 旧 `streaming_chm_v2` checkpoint（单通道旧 U-Net 状态字典、旧默认配置）与本版本网络结构/参数键不兼容，`load_checkpoint` 会明确抛出 `Incompatible checkpoint` 错误（包含 legacy/v2 提示），不保留旧模型兼容分支。因此 `exp02_150ep/checkpoints/*` 与 `exp03_no_chm_150ep/checkpoints/*` 仅作为历史结果保留，不能用于本版本 resume 或直接评测；需用新配置重新训练生成 v3 checkpoint。
+- ��ǰ checkpoint ��ʽ����Ϊ `streaming_chm_v3`������ `model`��`optimizer`��`scheduler`��`epoch`��`global_step`��`config`��`best_metrics`��`rng_state`��`metrics`��resume У�� model ������ȫһ�²��ϸ���� `state_dict`��֧�ָֻ� epoch/global_step/LR ��������ֵԤ�Ƚ��ȣ��� `global_step/total_updates` ���㣩��
+- �� `streaming_chm_v2` checkpoint����ͨ���� U-Net ״̬�ֵ䡢��Ĭ�����ã��뱾�汾����ṹ/�����������ݣ�`load_checkpoint` ����ȷ�׳� `Incompatible checkpoint` ���󣨰��� legacy/v2 ��ʾ������������ģ�ͼ��ݷ�֧����� `exp02_150ep/checkpoints/*` �� `exp03_no_chm_150ep/checkpoints/*` ����Ϊ��ʷ����������������ڱ��汾 resume ��ֱ�����⣻��������������ѵ������ v3 checkpoint��
 
-### 10.2 既有实验与旧 README 的不一致项（以实际源码/日志为准）
+### 10.2 ����ʵ����� README �Ĳ�һ�����ʵ��Դ��/��־Ϊ׼��
 
-检查 `exp02_150ep` 与 `exp03_no_chm_150ep` 后确认：
+��� `exp02_150ep` �� `exp03_no_chm_150ep` ��ȷ�ϣ�
 
-- **exp02_150ep**：旧配置 schema（`patch_size=8`、`topk=5`、`cg_iterations=3`、`lr=0.001`、`weight_decay=0`、`normalize_for_loss=true`、`chm_heads=4`、`share_encoder/use_state_align/use_fhr/lambda_eps/lambda_init/chm_position` 等），当前 `config.py` 已明确拒绝这些旧键；训练日志包含可学习的逐 Cascade `lambda_k`（末轮升到约 0.36–10.12，并非固定 CG 0.1），没有 `gate/alpha`、`SSIM/DC Loss` 等当前日志字段。其最佳 val PSNR 为 **26.3416 dB（epoch 148）**、最佳 val SSIM 为 **0.7626（epoch 134）**，末轮为 26.1932 dB / 0.7609（`val_kspace_residual≈0.1024`）；旧 README 所写“27.217 dB / 0.7718”无法由现有 `exp02_150ep/metrics.jsonl` 复现。
-- **采样修复与加速率**：当前代码在数据出口对 GRO 掩码严格二值化 `(mask>0)`，测试与 `check_streaming_chm.py` 报告 `actual_R(total/sampled)=8.0000`（与 nominal R=8 一致）；`exp02` 日志早于该修复/诊断字段，未记录实际加速率，不能据其日志核验实际加速率。`exp03` 使用当前采样器/二值掩码协议。
-- **exp03_no_chm_150ep**：工作区历史中曾存在的未跟踪训练目录（未纳入本次提交），旧格式、`use_chm=false`、`data.root=data`；日志记录到 epoch 93/150（并非完成 150 轮），最佳 val PSNR **28.9032 dB（epoch 92）**、最佳 val SSIM **0.7939（epoch 90）**，末轮 28.8771 dB / 0.7924；因无 CHM，其 `gate_mean/gate_std/alpha_mean/alpha_std` 为 null、`gate_alpha=[]`。
-- 旧 README 称“正式全量训练尚未运行”，但工作区历史记录中存在上述 `exp02`（150 epoch）与 `exp03`（93 epoch）记录；旧入口 docstring 示例写 `best.pt`，实际保存的是 `best_psnr.pt`、`best_ssim.pt`、`last.pt`。本 README 已按实际源码与日志更新。
-- 旧实现在 `configs/streaming_chm.yaml` 的默认单通道幅度配置可由消融 A1（及 A0/A2 等）复现其核心设置；`exp02_150ep/` 与数据划分未被本次修改触碰，未跟踪的 `exp03_no_chm_150ep/` 未纳入本次提交。
+- **exp02_150ep**�������� schema��`patch_size=8`��`topk=5`��`cg_iterations=3`��`lr=0.001`��`weight_decay=0`��`normalize_for_loss=true`��`chm_heads=4`��`share_encoder/use_state_align/use_fhr/lambda_eps/lambda_init/chm_position` �ȣ�����ǰ `config.py` ����ȷ�ܾ���Щ�ɼ���ѵ����־������ѧϰ���� Cascade `lambda_k`��ĩ������Լ 0.36�C10.12�����ǹ̶� CG 0.1����û�� `gate/alpha`��`SSIM/DC Loss` �ȵ�ǰ��־�ֶΡ������ val PSNR Ϊ **26.3416 dB��epoch 148��**����� val SSIM Ϊ **0.7626��epoch 134��**��ĩ��Ϊ 26.1932 dB / 0.7609��`val_kspace_residual��0.1024`������ README ��д��27.217 dB / 0.7718���޷������� `exp02_150ep/metrics.jsonl` ���֡�
+- **�����޸��������**����ǰ���������ݳ��ڶ� GRO �����ϸ��ֵ�� `(mask>0)`�������� `check_streaming_chm.py` ���� `actual_R(total/sampled)=8.0000`���� nominal R=8 һ�£���`exp02` ��־���ڸ��޸�/����ֶΣ�δ��¼ʵ�ʼ����ʣ����ܾ�����־����ʵ�ʼ����ʡ�`exp03` ʹ�õ�ǰ������/��ֵ����Э�顣
+- **exp03_no_chm_150ep**����������ʷ�������ڵ�δ����ѵ��Ŀ¼��δ���뱾���ύ�����ɸ�ʽ��`use_chm=false`��`data.root=data`����־��¼�� epoch 93/150��������� 150 �֣������ val PSNR **28.9032 dB��epoch 92��**����� val SSIM **0.7939��epoch 90��**��ĩ�� 28.8771 dB / 0.7924������ CHM���� `gate_mean/gate_std/alpha_mean/alpha_std` Ϊ null��`gate_alpha=[]`��
+- �� README �ơ���ʽȫ��ѵ����δ���С�������������ʷ��¼�д������� `exp02`��150 epoch���� `exp03`��93 epoch����¼������� docstring ʾ��д `best.pt`��ʵ�ʱ������ `best_psnr.pt`��`best_ssim.pt`��`last.pt`���� README �Ѱ�ʵ��Դ������־���¡�
+- ��ʵ���� `configs/streaming_chm.yaml` ��Ĭ�ϵ�ͨ���������ÿ������� A1���� A0/A2 �ȣ�������������ã�`exp02_150ep/` �����ݻ���δ�������޸Ĵ�����δ���ٵ� `exp03_no_chm_150ep/` δ���뱾���ύ��
 
-## 11. 单元测试、冒烟测试与实测结果
+## 11. ��Ԫ���ԡ�ð�̲�����ʵ����
 
-运行：
+���У�
 
 ```bash
 python -m unittest discover -s tests -v
 ```
 
-测试按职责拆在 `test_config.py`、`test_model.py`、`test_history.py`、`test_operators.py`、`test_training.py` 和 `test_requirements.py`，共享夹具集中在 `tests/_support.py`。共 **48 个测试**，覆盖复数双通道互转/零残差恒等、magnitude 与 complex_ri 前向、2/3 次下采样与奇数尺寸、当前帧与 FIFO 编码一致性、余弦相似度公式、动态候选数 0/1/2/3/4、全低阈值严格恒等（即便输出投影含 bias）、单有效历史帧 Router、局部无匹配不影响其他位置、边界 padding/零范数、全无效 masked softmax 无 NaN、置信度/Gate 有限梯度、分块与非分块数值与梯度一致、FIFO 每帧一次写入/detach/样本与序列隔离/因果性、CG 固定 0.1、lambda_dc=1.0 与 Gradient Loss 梯度、三帧端到端反向、部分 Cascade CHM、预热 schedule 与 checkpoint resume、fixed_topk 回归、SENSE 伴随与二值 Mask 回归、HFEN/Gradient MAE/NMSE、三种历史诊断模式与首帧/有历史分组指标、全部消融 YAML 加载与一致性检查等。GitHub Actions 在 Python 3.10 与 3.11 的 CPU 环境运行该测试集。
+���԰�ְ����� `test_config.py`��`test_model.py`��`test_history.py`��`test_operators.py`��`test_training.py` �� `test_requirements.py`�������о߼����� `tests/_support.py`���� **48 ������**�����Ǹ���˫ͨ����ת/��в��ȡ�magnitude �� complex_ri ǰ��2/3 ���²����������ߴ硢��ǰ֡�� FIFO ����һ���ԡ��������ƶȹ�ʽ����̬��ѡ�� 0/1/2/3/4��ȫ����ֵ�ϸ��ȣ��������ͶӰ�� bias��������Ч��ʷ֡ Router���ֲ���ƥ�䲻Ӱ������λ�á��߽� padding/�㷶����ȫ��Ч masked softmax �� NaN�����Ŷ�/Gate �����ݶȡ��ֿ���Ƿֿ���ֵ���ݶ�һ�¡�FIFO ÿ֡һ��д��/detach/���������и���/����ԡ�CG �̶� 0.1��lambda_dc=1.0 �� Gradient Loss �ݶȡ���֡�˵��˷��򡢲��� Cascade CHM��Ԥ�� schedule �� checkpoint resume��fixed_topk �ع顢SENSE �������ֵ Mask �ع顢HFEN/Gradient MAE/NMSE��������ʷ���ģʽ����֡/����ʷ����ָ�ꡢȫ������ YAML ������һ���Լ��ȡ�GitHub Actions �� Python 3.10 �� 3.11 �� CPU �������иò��Լ���
 
-- **CPU 合成小尺寸冒烟**（`CUDA_VISIBLE_DEVICES=""`，16×16、3 帧、2 Cascade、1 CG step，complex_ri 与 magnitude 各一次前向+反向）：两次输出均为 `(1,3,16,16)`，输出与全部参数梯度有限，耗时约 0.31s；CPU 诊断路径返回 21 个字段且有限。
-- **CUDA 真实尺寸测试**（448×256、4 线圈、15 帧测试 volume，未训练随机权重仅用于显存/性能/管线验证，不代表重建质量）：
-  - 默认 B4/C2（1,426,300 参数）：`avg_frame_inference_ms≈126.6`（首帧≈64.4ms，稳态≈131.1ms），评价峰值显存≈366.06 MB；仅模型 step 基准峰值约 225 MB。
-  - CUDA Graph 整帧训练实测（448×256、batch=1、含损失+反向，10 Cascade 默认 B4/C2）：eager 单帧约 **335 ms/帧**（不同运行 334–380 ms，CPU 下发 2 万余个小 kernel 导致 GPU 利用率仅约 20–25%）；启用 `trainer.compile=true` 的整帧 CUDA Graph 捕获后约 **83 ms/帧**（约 4× 加速），训练阶段 GPU 利用率基本保持 100%。完整数据集 1 epoch 实测（124 训练 volume、1796 帧、15 验证 volume，含固定 Top-K→自适应阈值阶段切换的图释放/重捕获与验证推理图捕获）：`epoch_seconds=169.06 s`（此前同配置旧实现日志约 545–550 s/epoch，约 3.2× 加速）；nvidia-smi 1 s 采样 173 个点，平均 GPU 利用率 **92.5%**，中位数 100%，146/173 个采样点为 100%（其余主要来自进程启动、图捕获、验证/数据准备间隙）。数值上，图内前向损失与 eager 逐帧一致（loss maxdiff=0.0），参数梯度差异在 cuDNN/TF32 自身重复运行随机误差量级内（单帧约 1e-5，eager 重复运行本身约 6e-6）；已实测默认配置、magnitude + legacy U-Net（A1）与无 CHM（A3）的图捕获，以及真实尺寸下的图内断点续训（resume 到 epoch 2）。
-  - 验证/评价/推理前向 CUDA Graph 实测（默认 10 Cascade、448×256）：验证单帧 `avg_frame_inference_ms` 由 eager 约 **99.98 ms** 降至 **29.58 ms**，全部验证指标/损失与 eager 完全一致（maxdiff=0.0）；`evaluate_streaming_chm.py` 的 `normal` / `bypass_chm` / `wrong_history` 三种模式在真实数据上保存的预测幅度与 eager 均逐元素一致（maxdiff=0.0），3 Cascade 快速测试中单帧约 24.6→9.0 ms（另已核对三种模式输出互不相同）。显存方面：单个整帧训练图捕获时 `max_memory_allocated≈4.7 GB`、预留约 4.8 GB；同阶段两个形状/两个阶段图约 9.6 GB 预留，切换阶段释放旧图后自动回收（9.58→4.90 GB）；全部在 24 GB RTX 4090 上验证通过。
-  - 数据准备加速：后台线程预取 HDF5 读取（约 0.38 s/volume）+ GRO 掩码生成（约 7 ms）+ pinned 异步拷贝，与 GPU 训练重叠；`estimate_sens_from_kspace` 静默路径不再计算并拷贝 ACS 覆盖率统计；SSIM 均匀核缓存消除捕获期间主机张量创建。
-  - 同架构无 CHM A3（969,300 参数）：`avg_frame_inference_ms≈61.6`（首帧≈65.2ms，稳态≈61.3ms），评价峰值显存≈359.03 MB。
-  - 单帧训练前向+反向实测峰值显存（448×256、batch=1、chunk=512）：约 **4.32 GB**；chunk=128/512/null 的 autograd 峰值接近（分块主要降低前向临时峰值并保持梯度一致）。
-  - 参数量（构造实测）：A0=1,128,298；A1=1,386,578；A2=1,128,628；A3=969,300；A4=1,426,300；B4=1,426,300；B5=1,289,200；C2=1,426,300。旧 exp03 记录的无 CHM 参数量为 686,954（旧架构）、评价记录平均 58.0ms/峰值 705.5MB（历史产物，测量实现与本次不完全相同，仅作背景对照；新默认 B4 增加参数与 CHM 计算，显存/耗时变化以本节实测为准，未运行完整 150 epoch 训练，不虚构重建指标）。
-- 本机未安装 `scipy/skimage`，HFEN 使用自实现的统一 LoG conv 核（参数已记录）；无新增外部依赖。
-- **实测与估算区分**：上表中的参数量为逐配置构造精确计数（实测）；推理耗时/显存实测覆盖默认 B4/C2（含评价指标计算）与 A3（无 CHM）；单帧训练峰值显存实测覆盖默认 B4/C2（448×256、batch=1、chunk=512）。其余未运行配置（A0/A1/A2/A4/B2/B3/B5/C1/C3 等）的显存仅可按参数量、生效 CHM 级数与 1/4 分辨率 Bottleneck 激活规模估算，未逐一实测；不对未运行实验虚构重建指标或耗时。
+- **CPU �ϳ�С�ߴ�ð��**��`CUDA_VISIBLE_DEVICES=""`��16��16��3 ֡��2 Cascade��1 CG step��complex_ri �� magnitude ��һ��ǰ��+���򣩣����������Ϊ `(1,3,16,16)`�������ȫ�������ݶ����ޣ���ʱԼ 0.31s��CPU ���·������ 21 ���ֶ������ޡ�
+- **CUDA ��ʵ�ߴ����**��448��256��4 ��Ȧ��15 ֡���� volume��δѵ�����Ȩ�ؽ������Դ�/����/������֤���������ؽ���������
+  - Ĭ�� B4/C2��1,426,300 ��������`avg_frame_inference_ms��126.6`����֡��64.4ms����̬��131.1ms�������۷�ֵ�Դ��366.06 MB����ģ�� step ��׼��ֵԼ 225 MB��
+  - CUDA Graph ��֡ѵ��ʵ�⣨448��256��batch=1������ʧ+����10 Cascade Ĭ�� B4/C2����eager ��֡Լ **335 ms/֡**����ͬ���� 334�C380 ms��CPU �·� 2 �����С kernel ���� GPU �����ʽ�Լ 20�C25%�������� `trainer.compile=true` ����֡ CUDA Graph �����Լ **83 ms/֡**��Լ 4�� ���٣���ѵ���׶� GPU �����ʻ������� 100%���������ݼ� 1 epoch ʵ�⣨124 ѵ�� volume��1796 ֡��15 ��֤ volume�����̶� Top-K������Ӧ��ֵ�׶��л���ͼ�ͷ�/�ز�������֤����ͼ���񣩣�`epoch_seconds=169.06 s`����ǰͬ���þ�ʵ����־Լ 545�C550 s/epoch��Լ 3.2�� ���٣���nvidia-smi 1 s ���� 173 ���㣬ƽ�� GPU ������ **92.5%**����λ�� 100%��146/173 ��������Ϊ 100%��������Ҫ���Խ���������ͼ������֤/����׼����϶������ֵ�ϣ�ͼ��ǰ����ʧ�� eager ��֡һ�£�loss maxdiff=0.0���������ݶȲ����� cuDNN/TF32 �����ظ����������������ڣ���֡Լ 1e-5��eager �ظ����б���Լ 6e-6������ʵ��Ĭ�����á�magnitude + legacy U-Net��A1������ CHM��A3����ͼ�����Լ���ʵ�ߴ��µ�ͼ�ڶϵ���ѵ��resume �� epoch 2����
+  - ��֤/����/����ǰ�� CUDA Graph ʵ�⣨Ĭ�� 10 Cascade��448��256������֤��֡ `avg_frame_inference_ms` �� eager Լ **99.98 ms** ���� **29.58 ms**��ȫ����ָ֤��/��ʧ�� eager ��ȫһ�£�maxdiff=0.0����`evaluate_streaming_chm.py` �� `normal` / `bypass_chm` / `wrong_history` ����ģʽ����ʵ�����ϱ����Ԥ������� eager ����Ԫ��һ�£�maxdiff=0.0����3 Cascade ���ٲ����е�֡Լ 24.6��9.0 ms�����Ѻ˶�����ģʽ���������ͬ�����Դ淽�棺������֡ѵ��ͼ����ʱ `max_memory_allocated��4.7 GB`��Ԥ��Լ 4.8 GB��ͬ�׶�������״/�����׶�ͼԼ 9.6 GB Ԥ�����л��׶��ͷž�ͼ���Զ����գ�9.58��4.90 GB����ȫ���� 24 GB RTX 4090 ����֤ͨ����
+  - ����׼�����٣���̨�߳�Ԥȡ HDF5 ��ȡ��Լ 0.38 s/volume��+ ACS-GRO ��������+ pinned �첽�������� GPU ѵ���ص���`estimate_sens_from_kspace` ��Ĭ·�����ټ��㲢���� ACS ������ͳ�ƣ�SSIM ���Ⱥ˻������������ڼ���������������
+  - ͬ�ܹ��� CHM A3��969,300 ��������`avg_frame_inference_ms��61.6`����֡��65.2ms����̬��61.3ms�������۷�ֵ�Դ��359.03 MB��
+  - ��֡ѵ��ǰ��+����ʵ���ֵ�Դ棨448��256��batch=1��chunk=512����Լ **4.32 GB**��chunk=128/512/null �� autograd ��ֵ�ӽ����ֿ���Ҫ����ǰ����ʱ��ֵ�������ݶ�һ�£���
+  - ������������ʵ�⣩��A0=1,128,298��A1=1,386,578��A2=1,128,628��A3=969,300��A4=1,426,300��B4=1,426,300��B5=1,289,200��C2=1,426,300���� exp03 ��¼���� CHM ������Ϊ 686,954���ɼܹ��������ۼ�¼ƽ�� 58.0ms/��ֵ 705.5MB����ʷ�������ʵ���뱾�β���ȫ��ͬ�������������գ���Ĭ�� B4 ���Ӳ����� CHM ���㣬�Դ�/��ʱ�仯�Ա���ʵ��Ϊ׼��δ�������� 150 epoch ѵ�������鹹�ؽ�ָ�꣩��
+- ����δ��װ `scipy/skimage`��HFEN ʹ����ʵ�ֵ�ͳһ LoG conv �ˣ������Ѽ�¼�����������ⲿ������
+- **ʵ�����������**���ϱ��еĲ�����Ϊ�����ù��쾫ȷ������ʵ�⣩��������ʱ/�Դ�ʵ�⸲��Ĭ�� B4/C2��������ָ����㣩�� A3���� CHM������֡ѵ����ֵ�Դ�ʵ�⸲��Ĭ�� B4/C2��448��256��batch=1��chunk=512��������δ�������ã�A0/A1/A2/A4/B2/B3/B5/C1/C3 �ȣ����Դ���ɰ�����������Ч CHM ������ 1/4 �ֱ��� Bottleneck �����ģ���㣬δ��һʵ�⣻����δ����ʵ���鹹�ؽ�ָ����ʱ��
 
-## 12. 推荐实验运行顺序
+## 12. �Ƽ�ʵ������˳��
 
-1. 先运行 A0/A3/A2/A4 验证基础表示、U-Net 深度/通道与旧 Top-3 CHM 的影响（尤其确认新 U-Net 与 complex_ri 是否改善结构/高频细节）。
-2. 运行 B2 对照 cosine 相似度与固定 Top-3；再运行 B3（自适应阈值无显式置信度）与 B4（自适应阈值 + 显式置信度），分别隔离动态候选选择与匹配置信度的贡献。
-3. 运行 B5 检验只在前 7 级注入 CHM 是否减少后期过平滑/提升高频保持。
-4. 运行 C1→C2→C3 扫描 DC Loss 权重（0.5/1.0）与 Gradient Loss（0.05），观察 PSNR/SSIM/HFEN/Gradient MAE 与 `zero_match_ratio`、`similarity_mean`、`match_confidence_mean`、`history_injection_ratio` 等训练统计；每组使用同一份训练预算/种子/数据划分与统一评价协议，使用 `normal` 历史模式做正式评价，并按需用 `bypass_chm`、`wrong_history` 做离线诊断对照。
+1. ������ A0/A3/A2/A4 ��֤������ʾ��U-Net ���/ͨ����� Top-3 CHM ��Ӱ�죨����ȷ���� U-Net �� complex_ri �Ƿ���ƽṹ/��Ƶϸ�ڣ���
+2. ���� B2 ���� cosine ���ƶ���̶� Top-3�������� B3������Ӧ��ֵ����ʽ���Ŷȣ��� B4������Ӧ��ֵ + ��ʽ���Ŷȣ����ֱ���붯̬��ѡѡ����ƥ�����ŶȵĹ��ס�
+3. ���� B5 ����ֻ��ǰ 7 ��ע�� CHM �Ƿ���ٺ��ڹ�ƽ��/������Ƶ���֡�
+4. ���� C1��C2��C3 ɨ�� DC Loss Ȩ�أ�0.5/1.0���� Gradient Loss��0.05�����۲� PSNR/SSIM/HFEN/Gradient MAE �� `zero_match_ratio`��`similarity_mean`��`match_confidence_mean`��`history_injection_ratio` ��ѵ��ͳ�ƣ�ÿ��ʹ��ͬһ��ѵ��Ԥ��/����/���ݻ�����ͳһ����Э�飬ʹ�� `normal` ��ʷģʽ����ʽ���ۣ��������� `bypass_chm`��`wrong_history` ��������϶��ա�
 
-## 13. 参考文献
+## 13. �ο�����
 
 - [Learning Truncated Causal History Model for Video Restoration, NeurIPS 2024](https://papers.nips.cc/paper_files/paper/2024/file/309fd617a4168d592e543690fbd094db-Paper-Conference.pdf)
-- [TURTLE 官方实现](https://github.com/Ascend-Research/Turtle)
-- [CineVN 官方实现](https://github.com/marcvornehm/CineVN)
+- [TURTLE �ٷ�ʵ��](https://github.com/Ascend-Research/Turtle)
+- [CineVN �ٷ�ʵ��](https://github.com/marcvornehm/CineVN)
