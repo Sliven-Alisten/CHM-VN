@@ -449,11 +449,11 @@ class TestOperatorsCgAndDiagnostics(unittest.TestCase):
         self.assertAlmostEqual(diag['measurement_relative_residual_energy_ratio'], float(ratio), places=5)
 
     def test_gro_mask_split_and_prepare_dataset(self):
-        m1 = generate_gro_mask(4, 64, 128, acceleration=8, seed=7)
-        m2 = generate_gro_mask(4, 64, 128, acceleration=8, seed=7)
+        m1 = generate_gro_mask(4, 64, 128, acceleration=4, seed=7)
+        m2 = generate_gro_mask(4, 64, 128, acceleration=4, seed=7)
         self.assertEqual(m1.shape, (4, 1, 64, 128))
         self.assertTrue(torch.equal(m1, m2))
-        self.assertEqual(int(m1[0, 0, 0].sum().item()), 128 // 8)
+        self.assertEqual(int(m1[0, 0, 0].sum().item()), 128 // 4)
         self.assertFalse(torch.equal(m1[0, 0, 0], m1[1, 0, 0]))
         self.assertEqual(mask_seed_for_volume(42, 'a', epoch=None), mask_seed_for_volume(42, 'a', epoch=None))
         self.assertNotEqual(mask_seed_for_volume(42, 'a', epoch=None), mask_seed_for_volume(42, 'a', epoch=0))

@@ -27,6 +27,7 @@ def prepare_tensors(sample, cfg: dict, device: torch.device, epoch: int | None =
         num_frames=t, height=h, width=w,
         acceleration=int(data_cfg.get('acceleration', 8)),
         acs_lines=int(data_cfg.get('acs_lines', 16)),
+        calib_lines=data_cfg.get('calib_lines', 16),
         seed=seed, device='cpu',
     ).unsqueeze(0).to(device=device, dtype=torch.float32)
     kspace = sample.kspace.unsqueeze(0).to(device=device)
