@@ -1,5 +1,6 @@
 --extra-index-url https://download.pytorch.org/whl/cu118
 h5py
+matplotlib>=3.6
 numpy<2.0.0
 PyYAML
 torch==2.0.*

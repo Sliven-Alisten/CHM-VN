@@ -33,6 +33,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--max-volumes', type=int, default=None, help='Limit number of inference volumes')
     parser.add_argument('--save-preds', type=str, default='runs/streaming_chm/infer_preds',
                         help='Directory to save predicted magnitudes (.pt per volume)')
+    parser.add_argument('--visualization-dir', type=str, default=None,
+                        help='PNG overview directory, defaults to --save-preds')
+    parser.add_argument('--no-visualizations', action='store_true',
+                        help='Skip four-row PNG overviews')
     parser.add_argument('--history-mode', choices=['normal', 'bypass_chm', 'wrong_history'], default='normal',
                         help='History diagnostic mode: normal / bypass_chm / wrong_history (offline)')
     parser.add_argument('--output', type=str, default='runs/streaming_chm/infer_metrics.json',
@@ -58,6 +62,8 @@ def main(argv: list[str] | None = None) -> int:
         output=args.output,
         overrides=overrides,
         history_mode=args.history_mode,
+        save_visualizations=not args.no_visualizations,
+        visualization_dir=args.visualization_dir,
     )
 
 

@@ -20,6 +20,12 @@ python infer_streaming_chm.py --config configs/concat_vn.yaml --checkpoint runs/
 
 可通过 `--set model.history_length=3` 调整历史长度。评价和推理从 checkpoint 恢复模型配置，须使用与训练一致的权重结构。现有 `--history-mode bypass_chm` 在 Concat-VN 中表示将历史输入置零，`wrong_history` 使用更早的已完成帧。CUDA Graph 路径也保存最终复数图像并在每帧结束后更新 FIFO。
 
+## 推理可视化
+
+`infer_streaming_chm.py` 默认在 `--save-preds` 目录中为每个 volume 保存 `<volume_id>_overview.png`。每列对应一帧，四行依次为 Ground truth、Zero-filled、Reconstruction 和相对绝对误差。Zero-filled 与 Reconstruction 行标注逐帧 PSNR、SSIM 的平均值。误差为幅度差除以该帧 GT 最大值，色标固定为 0–0.25。标题包含模型、训练轮数、Cascade/CG 数量、checkpoint 和 volume 名称。超过 20 帧时按顺序分页保存。
+
+可用 `--visualization-dir <目录>` 指定图片目录，或用 `--no-visualizations` 关闭图片输出。原有预测 `.pt` 和指标 JSON 继续保存。绘图需要安装 `requirements.txt` 中的 Matplotlib。
+
 ## 项目结构与环境
 
 代码按用途放置，入口脚本留在仓库根目录，模型实现集中在 `src/streaming_chm/`：

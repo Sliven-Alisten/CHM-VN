@@ -24,7 +24,7 @@ from .config import (
     validate_config,
 )
 from .cuda_graph import CudaGraphInferRunner
-from .data import mask_seed_for_volume, volume_shape_counts
+from .data import mask_seed_for_volume, volume_shape_counts, zero_filled_reconstruction
 from .losses import kspace_residual_terms, magnitude_l1_loss
 from .metrics import HFEN_FILTER_SPEC, per_frame_metrics, summarize_metrics
 from .prepare import prepare_volume
@@ -80,7 +80,13 @@ def _load_model_for_eval(cfg: dict, checkpoint: str | None, overrides: list[str]
             ) from exc
         print(f'[checkpoint] loaded {checkpoint}', flush=True)
     model.eval()
-    return model, cfg, device
+    checkpoint_info = {
+        'name': Path(checkpoint).stem if checkpoint else 'untrained',
+        'epoch': int(ckpt['epoch']) if ckpt is not None else None,
+        'epochs': int(ckpt['config'].get('trainer', {}).get('epochs', cfg['trainer']['epochs']))
+        if ckpt is not None else int(cfg['trainer']['epochs']),
+    }
+    return model, cfg, device, checkpoint_info
 
 
 def _add_scaled(dst: dict[str, float], src: dict[str, float], weight: float) -> None:
@@ -104,11 +110,13 @@ def run_evaluate(
         output: str | None = None,
         overrides: list[str] | None = None,
         history_mode: str = 'normal',
+        save_visualizations: bool = False,
+        visualization_dir: str | None = None,
 ) -> int:
     """Evaluate or run inference; `infer` and `evaluate` share this routine."""
     if history_mode not in HISTORY_MODES:
         raise ValueError(f'history_mode must be one of {HISTORY_MODES}, got {history_mode!r}')
-    model, cfg, device = _load_model_for_eval(cfg, checkpoint, overrides)
+    model, cfg, device, checkpoint_info = _load_model_for_eval(cfg, checkpoint, overrides)
 
     if files:
         paths = [resolve_path(f) for f in files]
@@ -132,6 +140,12 @@ def run_evaluate(
     save_dir = resolve_path(save_preds) if save_preds else None
     if save_dir:
         save_dir.mkdir(parents=True, exist_ok=True)
+    viz_dir = None
+    if save_visualizations:
+        viz_dir = resolve_path(visualization_dir) if visualization_dir else (
+            save_dir if save_dir else resolve_path(cfg['trainer']['output_dir']) / 'infer_visualizations'
+        )
+        viz_dir.mkdir(parents=True, exist_ok=True)
 
     metric_sums: dict[str, float] = {}
     total_frames = 0
@@ -302,6 +316,25 @@ def run_evaluate(
                     'target_mag': target[0].cpu(),
                     'volume_id': volume_id,
                 }, save_dir / f'{volume_id}.pt')
+
+            if viz_dir is not None:
+                from .visualization import save_reconstruction_overview
+
+                zf = zero_filled_reconstruction(y, mask, sens, fft_norm=model.fft_norm)
+                zf_metrics = per_frame_metrics(zf, target)
+                architecture = 'Concat-VN' if model.history_is_image else 'CHM-VN'
+                ckpt_label = checkpoint_info['name']
+                if checkpoint_info['epoch'] is not None:
+                    ckpt_label += f" ckpt (epoch {checkpoint_info['epoch']})"
+                title = (
+                    f"{architecture} | {checkpoint_info['epochs']} epochs | "
+                    f"{model.num_cascades} cascades / {model.cg_iterations} CG | "
+                    f"{ckpt_label} | {split} volume | {volume_id}"
+                )
+                save_reconstruction_overview(
+                    target, zf, x_pred, zf_metrics, frame_metrics, title,
+                    viz_dir / f'{volume_id}_overview.png', cascades=model.num_cascades,
+                )
 
     timing = summarize_timing(per_sequence_ms)
     aggregated = {k: v / max(total_frames, 1) for k, v in metric_sums.items()}

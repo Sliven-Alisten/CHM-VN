@@ -17,6 +17,7 @@ from streaming_chm.evaluation import run_evaluate
 from streaming_chm.fft_sense import sense_adjoint
 from streaming_chm.losses import streaming_chm_loss
 from streaming_chm.training import run_train
+from streaming_chm.visualization import save_reconstruction_overview
 
 
 def make_model(history_length=2):
@@ -155,8 +156,21 @@ class TestConcatVN(unittest.TestCase):
                 cfg['trainer'].update(epochs=2, resume=str(checkpoint))
                 self.assertEqual(run_train(cfg), 0)
                 self.assertEqual(run_evaluate(cfg, checkpoint=str(checkpoint),
-                                              output=str(root / 'metrics.json')), 0)
+                                              output=str(root / 'metrics.json'), save_visualizations=True,
+                                              visualization_dir=str(root / 'figures')), 0)
             self.assertTrue((root / 'metrics.json').is_file())
+            self.assertEqual(len(list((root / 'figures').glob('*_overview.png'))), 1)
+
+    def test_overview_pagination(self):
+        target = torch.rand(1, 3, 16, 16)
+        metrics = {'psnr': torch.tensor([20., 21., 22.]), 'ssim': torch.tensor([0.7, 0.8, 0.9])}
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = save_reconstruction_overview(
+                target, target * 0.5, target * 0.9, metrics, metrics,
+                'Concat-VN test', Path(tmp) / 'overview.png', cascades=2, frames_per_page=2,
+            )
+            self.assertEqual([p.name for p in paths], ['overview_part01.png', 'overview_part02.png'])
+            self.assertTrue(all(p.is_file() and p.stat().st_size > 0 for p in paths))
 
     def test_graph_modules_match_eager(self):
         model = make_model().eval()
