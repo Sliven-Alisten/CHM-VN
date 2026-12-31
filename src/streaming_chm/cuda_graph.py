@@ -79,9 +79,12 @@ class FrameGraphModule(nn.Module):
         self.hb, self.wb = hb, wb
         channels = int(model.bottleneck_channels)
         if self.cap > 0:
+            history_shape = ((self.cap, 1, 1, self.height, self.width) if model.history_is_image
+                             else (self.cap, 1, channels, hb, wb))
             self.register_buffer(
                 'hist_feats',
-                torch.zeros((self.cap, 1, channels, hb, wb), dtype=torch.float32, device=device),
+                torch.zeros(history_shape, dtype=torch.complex64 if model.history_is_image else torch.float32,
+                            device=device),
                 persistent=False,
             )
             self.register_buffer(
@@ -173,7 +176,7 @@ class FrameGraphModule(nn.Module):
         last_z = x
         chm_stats_by_cascade: dict[int, dict] = {}
         for k in range(model.num_cascades):
-            enc_input = model._build_encoder_input(x, scale)
+            enc_input = model._cascade_encoder_input(x, scale, slots)
             bottleneck, skips = model.encoder(enc_input)
             feat = bottleneck
             if slots is not None and k in model._chm_map:
@@ -208,8 +211,7 @@ class FrameGraphModule(nn.Module):
                 last_z = z
         if self.cap > 0:
             with torch.no_grad():
-                final_input = model._build_encoder_input(x.detach(), scale)
-                final_feat = model.encoder.encode_bottleneck(final_input).detach()
+                final_feat = model._history_feature(x.detach(), scale).detach()
         else:
             final_feat = torch.zeros((1, 1, 1, 1), dtype=torch.float32, device=y_t.device)
 
@@ -407,9 +409,11 @@ class FrameInferGraph:
         self.hb, self.wb = hb, wb
         bn_channels = int(model.bottleneck_channels)
         if self.store_capacity > 0:
+            history_shape = ((self.store_capacity, 1, 1, height, width) if model.history_is_image
+                             else (self.store_capacity, 1, bn_channels, hb, wb))
             self.hist_feats = torch.zeros(
-                (self.store_capacity, 1, bn_channels, hb, wb),
-                dtype=torch.float32, device=device,
+                history_shape, dtype=torch.complex64 if model.history_is_image else torch.float32,
+                device=device,
             )
             self.hist_valid = torch.zeros(
                 (self.store_capacity, 1), dtype=torch.bool, device=device,
@@ -432,7 +436,9 @@ class FrameInferGraph:
         )
         self.buf_blend = torch.tensor(float(blend_value), dtype=torch.float32, device=device)
         self.out_x = torch.zeros((1, height, width), dtype=torch.complex64, device=device)
-        self.out_feat = torch.zeros((1, bn_channels, hb, wb), dtype=torch.float32, device=device)
+        output_shape = (1, 1, height, width) if model.history_is_image else (1, bn_channels, hb, wb)
+        self.out_feat = torch.zeros(output_shape, dtype=torch.complex64 if model.history_is_image else torch.float32,
+                                    device=device)
         self.graph = None
         if self.history_enabled and model._chm_map:
             self.active_chms = [(k, model._chm_map[k]) for k in sorted(model._chm_map.keys())]
@@ -497,7 +503,7 @@ class FrameInferGraph:
         }
         x = ahy.to(torch.complex64)
         for k in range(model.num_cascades):
-            enc_input = model._build_encoder_input(x, scale)
+            enc_input = model._cascade_encoder_input(x, scale, slots)
             bottleneck, skips = model.encoder(enc_input)
             feat = bottleneck
             if slots is not None and k in model._chm_map:
@@ -523,8 +529,7 @@ class FrameInferGraph:
             rhs = (ahy + CG_LAMBDA * z).to(torch.complex64)
             x = complex_cg(normal_op, rhs=rhs, x0=z, steps=model.cg_iterations, check=False)
         if self.store_capacity > 0:
-            final_input = model._build_encoder_input(x, scale)
-            final_feat = model.encoder.encode_bottleneck(final_input)
+            final_feat = model._history_feature(x, scale)
             self.out_feat.copy_(final_feat)
             for i in range(self.store_capacity - 1):
                 self.hist_feats[i].copy_(self.hist_feats[i + 1])

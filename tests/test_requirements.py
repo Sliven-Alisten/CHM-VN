@@ -520,7 +520,7 @@ class TestNewRequirements(unittest.TestCase):
             for i in range(3):
                 _write_consistent_h5(root / f'vol_{i}.h5', seed=40 + i, t=2, c=2, h=16, w=16)
             manifest = tmp / 'splits' / 'split_manifest.json'
-            prepare_dataset(root, manifest, seed=42, acceleration=4, calib_lines=8, smooth_sigma=1.0)
+            prepare_dataset(root, manifest, seed=42, acceleration=4, acs_lines=4, calib_lines=4, smooth_sigma=1.0)
             base_sets = [
                 f'data.root={root}', f'data.split_manifest={manifest}',
                 'model.num_cascades=1', 'model.cg_iterations=1', 'model.patch_chunk_size=null',
@@ -530,7 +530,7 @@ class TestNewRequirements(unittest.TestCase):
                 'model.threshold_warmup_start_threshold=0.0',
                 'trainer.device=' + str(DEVICE), 'trainer.lr=1e-3', 'trainer.min_lr=1e-5',
                 'trainer.warmup_fraction=0.5', 'trainer.debug_logging=true', 'trainer.seed=42',
-                'data.acceleration=4', 'data.calib_lines=8', 'data.sens_smooth_sigma=1.0',
+                'data.acceleration=4', 'data.acs_lines=4', 'data.calib_lines=4', 'data.sens_smooth_sigma=1.0',
             ]
             out_direct = tmp / 'direct'
             cfg_direct = load_config(CONFIG_FILE, base_sets + [
@@ -776,7 +776,7 @@ class TestNewRequirements(unittest.TestCase):
             cfg = load_config(CONFIG_FILE, [
                 'model.num_cascades=1', 'model.cg_iterations=1', 'model.patch_chunk_size=null',
                 'model.similarity_threshold=-1.0', 'trainer.device=' + str(DEVICE),
-                'data.acceleration=4', 'data.calib_lines=8', 'data.sens_smooth_sigma=1.0',
+                'data.acceleration=4', 'data.acs_lines=4', 'data.calib_lines=4', 'data.sens_smooth_sigma=1.0',
                 f'data.root={tmp}',
             ])
             model = build_model(cfg).to(DEVICE).eval()

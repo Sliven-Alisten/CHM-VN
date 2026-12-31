@@ -1,7 +1,7 @@
 """Per-sample FIFO history state for causal streaming reconstruction.
 
-Only one detached bottleneck feature (from the completed frame's final CG
-output encoded by the shared encoder) is stored per completed frame.  Every
+One detached tensor is stored per completed frame. CHM-VN stores encoded
+features and Concat-VN stores the final complex image. Every
 batch sample owns an independent FIFO and sequence id so that invalid frames,
 sequence switches and samples can never leak history into each other.
 """
@@ -15,7 +15,7 @@ import torch
 
 @dataclass
 class FrameHistory:
-    """Detached bottleneck feature of one completed frame for one sample."""
+    """Detached feature or complex image of one completed frame for one sample."""
 
     frame_id: int
     sequence_id: int

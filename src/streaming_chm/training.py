@@ -65,6 +65,8 @@ class _VolumePrefetcher:
         mask = generate_gro_mask(
             num_frames=t, height=h, width=w,
             acceleration=int(data_cfg.get('acceleration', 8)),
+            acs_lines=int(data_cfg.get('acs_lines', 16)),
+            calib_lines=data_cfg.get('calib_lines', 16),
             seed=seed, device='cpu',
         )
         try:
@@ -115,6 +117,8 @@ class _VolumePrefetcher:
             calib_lines=data_cfg.get('calib_lines', 16),
             smooth_sigma=float(data_cfg.get('sens_smooth_sigma', 2.0)),
             sens_eps=float(data_cfg.get('sens_eps', 1e-6)),
+            acs_lines=int(data_cfg.get('acs_lines', 16)),
+            acceleration=int(data_cfg.get('acceleration', 8)),
             verbose=False,
         )
         return volume_id, y, mask_dev, sens, target_dev

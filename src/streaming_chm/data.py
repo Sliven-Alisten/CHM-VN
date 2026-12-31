@@ -281,6 +281,7 @@ def prepare_dataset(
         smooth_sigma: float = 2.0,
         sens_eps: float = 1e-6,
         sample_check: bool = True,
+        acs_lines: int = 16,
 ) -> dict:
     """Validate volumes, create a deterministic 8:1:1 split manifest and prepare
     model-ready input checks.
@@ -316,6 +317,47 @@ def prepare_dataset(
             'limitation': 'These example filenames provide no verified patient identifiers; splits are disjoint '
                           'at volume level but cannot guarantee patient-level isolation.',
         })
+        report['sampling'] = {
+            'acceleration': int(acceleration),
+            'acs_lines': int(acs_lines),
+            'calib_lines': calib_lines,
+        }
+        if sample_check:
+            report['input_check'] = {}
+            for split in ('train', 'val', 'test'):
+                names = manifest['splits'][split]
+                if not names:
+                    continue
+                first_name = names[0]
+                sample = load_volume(data_root / first_name)
+                t, _, h, w = sample.kspace.shape
+                mask_seed = mask_seed_for_volume(int(seed), sample.volume_id, epoch=None)
+                mask = generate_gro_mask(
+                    num_frames=t, height=h, width=w, acceleration=acceleration,
+                    acs_lines=acs_lines, calib_lines=calib_lines,
+                    seed=mask_seed, device='cpu',
+                )
+                y, sens = prepare_observed_data(
+                    sample.kspace, mask, calib_lines=calib_lines, smooth_sigma=smooth_sigma,
+                    sens_eps=sens_eps, acs_lines=acs_lines,
+                    acceleration=acceleration,
+                )
+                report['input_check'][split] = {
+                    'file': first_name,
+                    'volume_id': sample.volume_id,
+                    'kspace_shape': list(sample.kspace.shape),
+                    'target_shape': list(sample.target_mag.shape),
+                    'mask_shape': list(mask.shape),
+                    'mask_seed': mask_seed,
+                    'y_shape': list(y.shape),
+                    'sens_shape': list(sens.shape),
+                    'all_finite': bool(
+                        torch.isfinite(y.real).all() and torch.isfinite(y.imag).all()
+                        and torch.isfinite(sens.real).all() and torch.isfinite(sens.imag).all()
+                        and torch.isfinite(sample.target_mag).all()
+                    ),
+                }
+            report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding='utf-8')
         return {'manifest': manifest, 'report': report, 'reused': True}
 
     splits = split_filenames_exact(
@@ -355,6 +397,11 @@ def prepare_dataset(
                           'at volume level but cannot guarantee patient-level isolation.',
         },
         'input_check': {},
+        'sampling': {
+            'acceleration': int(acceleration),
+            'acs_lines': int(acs_lines),
+            'calib_lines': calib_lines,
+        },
     }
     if sample_check:
         for split in ('train', 'val', 'test'):
@@ -364,10 +411,14 @@ def prepare_dataset(
             t, c, h, w = sample.kspace.shape
             mask_seed = mask_seed_for_volume(int(seed), sample.volume_id, epoch=None)
             mask = generate_gro_mask(
-                num_frames=t, height=h, width=w, acceleration=acceleration, seed=mask_seed, device='cpu',
+                num_frames=t, height=h, width=w, acceleration=acceleration,
+                acs_lines=acs_lines, calib_lines=calib_lines,
+                seed=mask_seed, device='cpu',
             )
             y, sens = prepare_observed_data(
-                sample.kspace, mask, calib_lines=calib_lines, smooth_sigma=smooth_sigma, sens_eps=sens_eps,
+                sample.kspace, mask, calib_lines=calib_lines, smooth_sigma=smooth_sigma,
+                sens_eps=sens_eps, acs_lines=acs_lines,
+                acceleration=acceleration,
             )
             report['input_check'][split] = {
                 'file': first_name,
@@ -426,22 +477,28 @@ def generate_gro_mask(
         seed: int | None = None,
         augment: bool = False,
         device: str | torch.device = 'cpu',
+        acs_lines: int = 16,
+        calib_lines: int | None = 16,
 ) -> torch.Tensor:
-    """Generate a strictly binary GRO mask using the local CineVN GROMaskFunc port.
+    """Generate a binary fixed-ACS GRO mask [T,1,H,W].
 
-    Seed/offset behavior and the R=acceleration sampling budget are unchanged;
-    values are binarized with `(mask > 0).astype(np.float32)` so rounding collisions
-    or integer casts can never produce weights > 1 or negative values.
+    Fixes the complete central ACS and selects exactly the remaining line budget
+    from a balanced outer GRO candidate set.
 
     Returns:
         Float mask [T, 1, H, W] with values strictly in {0.0, 1.0} (all readout rows
         share the same phase-encode mask). Applying it to kspace [T, C, H, W] yields
         y = M * kData.
     """
-    from .gro import GROMaskFunc
-
-    mask_func = GROMaskFunc(accelerations=[int(acceleration)])
-    mask_2d = mask_func(num_frames=num_frames, num_cols=width, seed=seed, augment=augment)  # [T, W]
+    if calib_lines is None or isinstance(calib_lines, bool) or not isinstance(calib_lines, int) or calib_lines <= 0:
+        raise ValueError(f'calib_lines must be a positive integer, got {calib_lines!r}')
+    if calib_lines > acs_lines:
+        raise ValueError(f'calib_lines must be <= acs_lines, got {calib_lines}/{acs_lines}')
+    from .gro import generate_gro_acs_mask
+    mask_2d = generate_gro_acs_mask(
+        num_frames=num_frames, width=width, acceleration=acceleration,
+        acs_lines=acs_lines, seed=seed, augment=augment,
+    )
     mask = torch.from_numpy((np.asarray(mask_2d) > 0).astype(np.float32))  # [T, W], strictly {0, 1}
     mask = mask.view(num_frames, 1, 1, width).expand(num_frames, 1, height, width).contiguous()
     return mask.to(device)
@@ -454,6 +511,8 @@ def prepare_observed_data(
         smooth_sigma: float = 2.0,
         sens_eps: float = 1e-6,
         verbose: bool = False,
+        acs_lines: int = 16,
+        acceleration: int = 8,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply binary mask and estimate per-frame coil sensitivities from measured data only.
 
@@ -473,7 +532,9 @@ def prepare_observed_data(
     mask_bin = (mask > 0).to(device=kspace.device, dtype=kspace.real.dtype)
     y_meas = kspace * mask_bin
     sens = estimate_sens_from_kspace(
-        y_meas, mask_bin, calib_lines=calib_lines, smooth_sigma=smooth_sigma, eps=sens_eps, verbose=verbose,
+        y_meas, mask_bin, calib_lines=calib_lines, smooth_sigma=smooth_sigma, eps=sens_eps,
+        verbose=verbose, acs_lines=acs_lines,
+        configured_acceleration=acceleration,
     )
     return y_meas, sens
 
@@ -537,14 +598,19 @@ def data_check(path: str | Path) -> dict:
     return info
 
 
-def acs_coverage(mask: torch.Tensor, calib_lines: int | None = 16) -> dict:
+def acs_coverage(mask: torch.Tensor, calib_lines: int | None = 16,
+                 acs_lines: int = 16,
+                 acceleration: int = 8) -> dict:
     """Report actual measured coverage of the central ACS calibration window.
 
     GRO lines are not automatically added; incomplete ACS coverage is reported
     so data/sampling issues are visible before training. Also reports total_lines,
     sampled_lines and actual acceleration total_lines / sampled_lines.
     """
-    return acs_sampling_coverage(mask, calib_lines=calib_lines)
+    return acs_sampling_coverage(
+        mask, calib_lines=calib_lines,
+        acs_lines=acs_lines, configured_acceleration=acceleration,
+    )
 
 
 def sensitivity_normalization_stats(sens: torch.Tensor) -> dict:

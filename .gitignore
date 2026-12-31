@@ -12,6 +12,7 @@ build/
 dist/
 evaluations/
 runs/
+/run/
 logs/
 data/
 dataset_cache.pkl

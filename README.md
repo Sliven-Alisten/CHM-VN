@@ -2,6 +2,24 @@
 
 基于 [CineVN](https://github.com/marcvornehm/CineVN) 的展开式重建框架与 [TURTLE](https://github.com/Ascend-Research/Turtle) 的因果历史建模思想，CHM-VN 利用已完成重建的历史帧辅助当前帧恢复。
 
+## Concat-VN
+
+`configs/concat_vn.yaml` 选择 `model.architecture=concat_vn`。原 CHM-VN 配置仍可使用，未指定 architecture 时默认选择 `chm_vn`。
+
+Concat-VN 在每级 Cascade 的共享 Encoder 前拼接当前复数图像和历史最终重建图像。默认 `history_length: 2`，输入通道依次为当前帧实部、虚部、上一帧实部、虚部、上两帧实部、虚部。Encoder 输入通道数为 `2 * (1 + history_length)`，Decoder 输出两通道复数残差。独立 Decoder、跳跃连接和 CG 数据一致性沿用原结构。网络不实例化 CHM。
+
+历史 FIFO 按样本维护，仅在当前帧全部 Cascade 和最终 CG 完成后写入一次。缓存保存已 detach 的原尺度复数图像，各级拼接时均使用当前测量的 RMS 尺度归一化。缺失历史填零，sequence_id 改变时清空对应样本缓存。新序列也可传入 `state=None`。训练、验证及推理均按时间顺序调用逐帧重建，历史输入不使用 GT。
+
+训练、评价和推理使用现有入口
+
+```bash
+python train_streaming_chm.py --config configs/concat_vn.yaml --device cuda
+python evaluate_streaming_chm.py --config configs/concat_vn.yaml --checkpoint runs/concat_vn/checkpoints/best_psnr.pt --split test --device cuda --output runs/concat_vn/test_metrics.json
+python infer_streaming_chm.py --config configs/concat_vn.yaml --checkpoint runs/concat_vn/checkpoints/best_psnr.pt --split test --device cuda --save-preds runs/concat_vn/infer_preds --output runs/concat_vn/infer_metrics.json
+```
+
+可通过 `--set model.history_length=3` 调整历史长度。评价和推理从 checkpoint 恢复模型配置，须使用与训练一致的权重结构。现有 `--history-mode bypass_chm` 在 Concat-VN 中表示将历史输入置零，`wrong_history` 使用更早的已完成帧。CUDA Graph 路径也保存最终复数图像并在每帧结束后更新 FIFO。
+
 ## 项目结构与环境
 
 代码按用途放置，入口脚本留在仓库根目录，模型实现集中在 `src/streaming_chm/`：
@@ -345,7 +363,7 @@ $$
 | threshold_warmup_start_threshold | 0.0 |
 | patch_chunk_size | 1024（`null` 关闭分块） |
 | use_local_align / use_temporal_router / use_gate | `true` / `true` / `true` |
-| fft_norm / sampling_type | `ortho` / `gro` |
+| fft_norm | `ortho` |
 | l1_weight / ssim_weight | 0.8 / 0.2 |
 | lambda_dc / lambda_grad | 1.0 / 0.0 |
 | epochs / optimizer / lr / min_lr / weight_decay | 150 / AdamW / 3e-4 / 1e-6 / 1e-4 |
@@ -356,7 +374,9 @@ $$
 | data.root / split_manifest / acceleration | `../data` / `splits/split_manifest.json` / 8 |
 | calib_lines / sens_smooth_sigma / sens_eps | 16 / 2.0 / 1e-6 |
 
-数据加载方式、8:1:1 划分清单、GRO 采样预算、本地 `gro.py` 与敏感性图估计逻辑未改变；GRO 掩码在数据出口严格二值化为 `{0.0,1.0}`，诊断报告实际加速率 `total_lines / sampled_lines`（默认 R=8 时为 8.0000）。若当前检出中数据位于仓库内 `./data`，运行命令时追加 `--data-root data` 即可（未改变默认配置语义）。
+默认使用 ACS-GRO 欠采样：每帧在相位编码方向固定采集中心 `acs_lines=16` 条 ACS，再从 ACS 外 GRO 候选中均衡选取其余线。总预算严格为 `round(W / acceleration)`，默认 W=256、R=8 时每帧恰为 32 条，ACS=16 条、外围 GRO=16 条；掩码是 `{0,1}`。`calib_lines` 控制敏感性图使用的中心校准窗口，默认 16，且它不大于 `acs_lines`。准备、训练预取、检查、评估和推理均读取同一配置。
+
+ACS-GRO 只用当前帧实际观测到的 k-space 估计敏感性图，不会从完整 k-space 补入未采样数据。检查命令会分别报告实际总加速率、每帧采样线数、ACS 覆盖率和外围采样线数。若当前检出中数据位于仓库内 `./data`，运行命令时追加 `--data-root data` 即可。
 
 ## 8. 训练日志、评价指标与诊断
 
@@ -491,7 +511,7 @@ python -m unittest discover -s tests -v
   - 默认 B4/C2（1,426,300 参数）：`avg_frame_inference_ms≈126.6`（首帧≈64.4ms，稳态≈131.1ms），评价峰值显存≈366.06 MB；仅模型 step 基准峰值约 225 MB。
   - CUDA Graph 整帧训练实测（448×256、batch=1、含损失+反向，10 Cascade 默认 B4/C2）：eager 单帧约 **335 ms/帧**（不同运行 334–380 ms，CPU 下发 2 万余个小 kernel 导致 GPU 利用率仅约 20–25%）；启用 `trainer.compile=true` 的整帧 CUDA Graph 捕获后约 **83 ms/帧**（约 4× 加速），训练阶段 GPU 利用率基本保持 100%。完整数据集 1 epoch 实测（124 训练 volume、1796 帧、15 验证 volume，含固定 Top-K→自适应阈值阶段切换的图释放/重捕获与验证推理图捕获）：`epoch_seconds=169.06 s`（此前同配置旧实现日志约 545–550 s/epoch，约 3.2× 加速）；nvidia-smi 1 s 采样 173 个点，平均 GPU 利用率 **92.5%**，中位数 100%，146/173 个采样点为 100%（其余主要来自进程启动、图捕获、验证/数据准备间隙）。数值上，图内前向损失与 eager 逐帧一致（loss maxdiff=0.0），参数梯度差异在 cuDNN/TF32 自身重复运行随机误差量级内（单帧约 1e-5，eager 重复运行本身约 6e-6）；已实测默认配置、magnitude + legacy U-Net（A1）与无 CHM（A3）的图捕获，以及真实尺寸下的图内断点续训（resume 到 epoch 2）。
   - 验证/评价/推理前向 CUDA Graph 实测（默认 10 Cascade、448×256）：验证单帧 `avg_frame_inference_ms` 由 eager 约 **99.98 ms** 降至 **29.58 ms**，全部验证指标/损失与 eager 完全一致（maxdiff=0.0）；`evaluate_streaming_chm.py` 的 `normal` / `bypass_chm` / `wrong_history` 三种模式在真实数据上保存的预测幅度与 eager 均逐元素一致（maxdiff=0.0），3 Cascade 快速测试中单帧约 24.6→9.0 ms（另已核对三种模式输出互不相同）。显存方面：单个整帧训练图捕获时 `max_memory_allocated≈4.7 GB`、预留约 4.8 GB；同阶段两个形状/两个阶段图约 9.6 GB 预留，切换阶段释放旧图后自动回收（9.58→4.90 GB）；全部在 24 GB RTX 4090 上验证通过。
-  - 数据准备加速：后台线程预取 HDF5 读取（约 0.38 s/volume）+ GRO 掩码生成（约 7 ms）+ pinned 异步拷贝，与 GPU 训练重叠；`estimate_sens_from_kspace` 静默路径不再计算并拷贝 ACS 覆盖率统计；SSIM 均匀核缓存消除捕获期间主机张量创建。
+  - 数据准备加速：后台线程预取 HDF5 读取（约 0.38 s/volume）+ ACS-GRO 掩码生成 + pinned 异步拷贝，与 GPU 训练重叠；`estimate_sens_from_kspace` 静默路径不再计算并拷贝 ACS 覆盖率统计；SSIM 均匀核缓存消除捕获期间主机张量创建。
   - 同架构无 CHM A3（969,300 参数）：`avg_frame_inference_ms≈61.6`（首帧≈65.2ms，稳态≈61.3ms），评价峰值显存≈359.03 MB。
   - 单帧训练前向+反向实测峰值显存（448×256、batch=1、chunk=512）：约 **4.32 GB**；chunk=128/512/null 的 autograd 峰值接近（分块主要降低前向临时峰值并保持梯度一致）。
   - 参数量（构造实测）：A0=1,128,298；A1=1,386,578；A2=1,128,628；A3=969,300；A4=1,426,300；B4=1,426,300；B5=1,289,200；C2=1,426,300。旧 exp03 记录的无 CHM 参数量为 686,954（旧架构）、评价记录平均 58.0ms/峰值 705.5MB（历史产物，测量实现与本次不完全相同，仅作背景对照；新默认 B4 增加参数与 CHM 计算，显存/耗时变化以本节实测为准，未运行完整 150 epoch 训练，不虚构重建指标）。

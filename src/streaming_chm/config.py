@@ -14,6 +14,7 @@ import torch
 import yaml
 
 from .data import discover_h5_files, load_split_manifest, split_volume_files
+from .concat_vn import ConcatVN
 from .model import StreamingCHM
 from .unet import canonical_activation, canonical_normalization
 
@@ -35,6 +36,7 @@ DATA_DEFAULTS = {
     'max_train_volumes': None,
     'max_val_volumes': None,
     'acceleration': 8,
+    'acs_lines': 16,
     'mask_seed': 42,
     'calib_lines': 16,
     'sens_smooth_sigma': 2.0,
@@ -42,6 +44,7 @@ DATA_DEFAULTS = {
 }
 
 MODEL_DEFAULTS = {
+    'architecture': 'chm_vn',
     'num_cascades': 10,
     'cg_iterations': 5,
     'history_length': 2,
@@ -72,7 +75,6 @@ MODEL_DEFAULTS = {
     'threshold_warmup_start_threshold': 0.0,
     'patch_chunk_size': 1024,
     'fft_norm': 'ortho',
-    'sampling_type': 'gro',
     'use_local_align': True,
     'use_temporal_router': True,
     'use_gate': True,
@@ -195,9 +197,12 @@ def _prepare_data(data_cfg) -> dict:
         if d[key] is not None:
             d[key] = _require_int(f'data.{key}', d[key], minimum=1)
     d['acceleration'] = _require_int('data.acceleration', d['acceleration'], minimum=1)
+    d['acs_lines'] = _require_int('data.acs_lines', d['acs_lines'], minimum=1)
     _require_int('data.mask_seed', d['mask_seed'])
     if d['calib_lines'] is not None:
         d['calib_lines'] = _require_int('data.calib_lines', d['calib_lines'], minimum=1)
+        if d['calib_lines'] > d['acs_lines']:
+            raise ValueError('data.calib_lines must be <= data.acs_lines')
     _require_number('data.sens_smooth_sigma', d['sens_smooth_sigma'], minimum=0.0)
     _require_number('data.sens_eps', d['sens_eps'], minimum=0.0, strict=True)
     return d
@@ -205,15 +210,21 @@ def _prepare_data(data_cfg) -> dict:
 
 def _prepare_model(model_cfg) -> dict:
     m = _merge_section('model', model_cfg, MODEL_DEFAULTS)
+    if m['architecture'] not in ('chm_vn', 'concat_vn'):
+        raise ValueError("model.architecture must be 'chm_vn' or 'concat_vn'")
     m['num_cascades'] = _require_int('model.num_cascades', m['num_cascades'], minimum=1)
     m['cg_iterations'] = _require_int('model.cg_iterations', m['cg_iterations'], minimum=0, maximum=5)
     m['history_length'] = _require_int('model.history_length', m['history_length'], minimum=0)
     m['use_chm'] = _require_bool('model.use_chm', m['use_chm'])
+    if m['architecture'] == 'concat_vn':
+        m['use_chm'] = False
     if m['image_representation'] not in ('magnitude', 'complex_ri'):
         raise ValueError(
             "model.image_representation must be 'magnitude' or 'complex_ri', "
             f"got {m['image_representation']!r}"
         )
+    if m['architecture'] == 'concat_vn' and m['image_representation'] != 'complex_ri':
+        raise ValueError('ConcatVN requires model.image_representation=complex_ri')
     if not isinstance(m['input_channels'], int) or isinstance(m['input_channels'], bool):
         raise ValueError('model.input_channels must be an integer')
     if not isinstance(m['output_channels'], int) or isinstance(m['output_channels'], bool):
@@ -327,8 +338,6 @@ def _prepare_model(model_cfg) -> dict:
         m['patch_chunk_size'] = _require_int('model.patch_chunk_size', m['patch_chunk_size'], minimum=1)
     if m['fft_norm'] != 'ortho':
         raise ValueError(f"model.fft_norm must be 'ortho', got {m['fft_norm']!r}")
-    if m['sampling_type'] != 'gro':
-        raise ValueError(f"model.sampling_type must be 'gro', got {m['sampling_type']!r}")
     for key in ('use_local_align', 'use_temporal_router', 'use_gate'):
         m[key] = _require_bool(f'model.{key}', m[key])
     if m['use_chm'] and m['history_length'] < 1:
@@ -439,7 +448,9 @@ def model_kwargs(model_cfg: dict) -> dict:
 
 
 def build_model(cfg: dict) -> StreamingCHM:
-    return StreamingCHM(**model_kwargs(cfg['model']))
+    model_cfg = _prepare_model(cfg['model'])
+    model_class = ConcatVN if model_cfg['architecture'] == 'concat_vn' else StreamingCHM
+    return model_class(**model_kwargs(model_cfg))
 
 
 def resolve_split(cfg: dict) -> dict[str, list[Path]]:

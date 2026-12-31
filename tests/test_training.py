@@ -130,7 +130,7 @@ class TestLossesMetricsAndTraining(unittest.TestCase):
             _write_consistent_h5(p2, seed=82, t=3, c=2, h=32, w=32)
             cfg = load_config(CONFIG_FILE, [
                 'model.num_cascades=2', 'model.cg_iterations=1', 'trainer.device=' + str(DEVICE),
-                'data.acceleration=4', 'data.calib_lines=8', 'data.sens_smooth_sigma=1.0',
+                'data.acceleration=4', 'data.acs_lines=8', 'data.calib_lines=8', 'data.sens_smooth_sigma=1.0',
             ])
             model = build_model(cfg).to(DEVICE).eval()
             result = _validate(model, [p1, p2], cfg, DEVICE)
@@ -201,7 +201,7 @@ class TestLossesMetricsAndTraining(unittest.TestCase):
             for i, t in enumerate([3, 2, 3, 2]):
                 _write_consistent_h5(root / f'vol_{i}.h5', seed=i, t=t, c=2, h=32, w=32)
             manifest = tmp / 'splits' / 'split_manifest.json'
-            prep = prepare_dataset(root, manifest, seed=42, acceleration=4, calib_lines=8, smooth_sigma=1.0)
+            prep = prepare_dataset(root, manifest, seed=42, acceleration=4, acs_lines=8, calib_lines=8, smooth_sigma=1.0)
             self.assertEqual(prep['manifest']['counts'], {'train': 2, 'val': 1, 'test': 1})
             out = tmp / 'run'
             base_sets = [
@@ -209,7 +209,7 @@ class TestLossesMetricsAndTraining(unittest.TestCase):
                 'model.num_cascades=2', 'model.cg_iterations=2', 'model.history_length=2',
                 'trainer.device=' + str(DEVICE), 'trainer.lr=1e-3', 'trainer.min_lr=1e-5',
                 'trainer.warmup_fraction=0.5', 'trainer.seed=42',
-                'data.acceleration=4', 'data.calib_lines=8', 'data.sens_smooth_sigma=1.0',
+                'data.acceleration=4', 'data.acs_lines=8', 'data.calib_lines=8', 'data.sens_smooth_sigma=1.0',
             ]
             cfg = load_config(CONFIG_FILE, base_sets + ['trainer.epochs=2', f'trainer.output_dir={out}'])
             splits = resolve_split(cfg)
@@ -428,14 +428,14 @@ class TestLossesMetricsAndTraining(unittest.TestCase):
             for i in range(3):
                 _write_consistent_h5(root / f'vol_{i}.h5', seed=300 + i, t=3, c=2, h=32, w=32)
             manifest = tmp / 'splits' / 'split_manifest.json'
-            prepare_dataset(root, manifest, seed=42, acceleration=4, calib_lines=8, smooth_sigma=1.0)
+            prepare_dataset(root, manifest, seed=42, acceleration=4, acs_lines=8, calib_lines=8, smooth_sigma=1.0)
             out = tmp / 'no_chm_run'
             cfg = load_config(CONFIG_FILE, [
                 f'data.root={root}', f'data.split_manifest={manifest}',
                 'model.use_chm=false', 'model.num_cascades=2', 'model.cg_iterations=1',
                 f'trainer.device={DEVICE}', 'trainer.epochs=1', f'trainer.output_dir={out}',
                 'trainer.debug_logging=true',
-                'data.acceleration=4', 'data.calib_lines=8', 'data.sens_smooth_sigma=1.0',
+                'data.acceleration=4', 'data.acs_lines=8', 'data.calib_lines=8', 'data.sens_smooth_sigma=1.0',
             ])
             self.assertFalse(cfg['model']['use_chm'])
             with redirect_stdout(io.StringIO()):

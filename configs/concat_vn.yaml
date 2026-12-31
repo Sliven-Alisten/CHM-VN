@@ -1,0 +1,57 @@
+data:
+  root: ../data
+  split_manifest: splits/split_manifest.json
+  split_seed: 42
+  train_fraction: 0.8
+  val_fraction: 0.1
+  test_fraction: 0.1
+  train_files: []
+  val_files: []
+  test_files: []
+  max_frames: null
+  max_train_volumes: null
+  max_val_volumes: null
+  acceleration: 8
+  acs_lines: 16
+  mask_seed: 42
+  calib_lines: 16
+  sens_smooth_sigma: 2.0
+  sens_eps: 1.0e-06
+model:
+  architecture: concat_vn
+  num_cascades: 10
+  cg_iterations: 5
+  history_length: 2
+  use_chm: false
+  image_representation: complex_ri
+  encoder_channels:
+  - 16
+  - 32
+  - 64
+  num_pool_layers: 2
+  input_channels: 2
+  output_channels: 2
+  normalization: groupnorm
+  activation: silu
+  fft_norm: ortho
+trainer:
+  epochs: 150
+  optimizer: AdamW
+  lr: 0.0003
+  min_lr: 1.0e-06
+  weight_decay: 0.0001
+  warmup_fraction: 0.05
+  scheduler: cosine
+  grad_clip: 1.0
+  l1_weight: 0.8
+  ssim_weight: 0.2
+  lambda_dc: 1.0
+  lambda_grad: 0.0
+  seed: 42
+  device: cuda
+  output_dir: runs/concat_vn
+  debug_logging: false
+  amp: false
+  compile: true
+  grad_diag_interval: 0
+  resume: null

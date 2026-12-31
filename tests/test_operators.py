@@ -7,7 +7,6 @@ from tests._support import (
     CONFIG_FILE,
     DEVICE,
     GRO,
-    GROMaskFunc,
     GROParam,
     Path,
     ROOT,
@@ -24,6 +23,7 @@ from tests._support import (
     fft2c,
     full_sampling_diagnostics,
     generate_gro_mask,
+    generate_gro_acs_mask,
     ifft2c,
     io,
     kspace_residual_terms,
@@ -56,7 +56,26 @@ from tests._support import (
 
 
 class TestPhase1MaskSensAndGradientChecks(unittest.TestCase):
-    def test_gro_and_mask_func_outputs_strictly_binary(self):
+    def test_gro_acs_exact_budget_center_coverage_and_temporal_variation(self):
+        width, acceleration, acs_lines = 256, 8, 16
+        new = generate_gro_acs_mask(15, width, acceleration, acs_lines, seed=123)
+        start = (width - acs_lines) // 2
+        self.assertEqual(new.shape, (15, 256))
+        self.assertTrue(np.isin(new, [0, 1]).all())
+        self.assertTrue(np.all(new[:, start:start + acs_lines] == 1))
+        self.assertTrue(np.all(new.sum(axis=1) == round(width / acceleration)))
+        self.assertTrue(np.all(new[:, :start].sum(axis=1) + new[:, start + acs_lines:].sum(axis=1) == 16))
+        self.assertTrue(np.array_equal(new, generate_gro_acs_mask(15, width, acceleration, acs_lines, seed=123)))
+        self.assertTrue(any(not np.array_equal(new[0], new[t]) for t in range(1, len(new))))
+        odd = generate_gro_acs_mask(3, 255, acceleration=8, acs_lines=16, seed=123)
+        odd_start = (255 - 16) // 2
+        self.assertTrue(np.all(odd.sum(axis=1) == 32))
+        self.assertTrue(np.all(odd[:, odd_start:odd_start + 16] == 1))
+        self.assertAlmostEqual(255 / 32, 7.96875)
+        with self.assertRaisesRegex(ValueError, 'ACS exceeds the sampling budget'):
+            generate_gro_acs_mask(2, 32, acceleration=4, acs_lines=9)
+
+    def test_gro_candidates_and_final_mask_are_binary(self):
         # E=2 accumulates kk=2 and kk=1 into samp before exit binarization.
         s_e2 = GRO(GROParam(PE=64, FR=6, n=8, E=2), offset=0.37)
         self.assertEqual(s_e2.shape, (64, 6, 2))
@@ -66,31 +85,10 @@ class TestPhase1MaskSensAndGradientChecks(unittest.TestCase):
         self.assertEqual(fr.shape, (48, 1))
         self.assertTrue(np.array_equal(s_e2, s_e2_tuple))
 
-        # Synthetic collisions (>1) and uint8-wrap value (256) must become 1, never 0 or 2.
-        fake_samp = np.zeros((64, 4, 1), dtype=np.float64)
-        fake_samp[10, 0, 0] = 2.0
-        fake_samp[20, 0, 0] = 256.0
-        fake_samp[30, 0, 0] = 3.0
-        fake_samp[11, 1, 0] = 2.0
-        with mock.patch('streaming_chm.gro.GRO', return_value=fake_samp):
-            m = generate_gro_mask(4, 8, 64, acceleration=8, seed=123, augment=True)
-            self.assertEqual(m.dtype, torch.float32)
-            self.assertEqual(set(torch.unique(m).tolist()), {0.0, 1.0})
-            row0 = m[0, 0, 0]
-            self.assertEqual(int(row0.sum()), 3)
-            self.assertEqual(float(row0[10]), 1.0)
-            self.assertEqual(float(row0[20]), 1.0)
-            self.assertEqual(float(row0[30]), 1.0)
-            self.assertEqual(int(m[1, 0, 0].sum()), 1)
-
-            mf = GROMaskFunc(accelerations=[8])
-            u8 = mf(4, 64, seed=123, augment=True)
-            self.assertEqual(u8.dtype, np.uint8)
-            self.assertTrue(np.all(np.isin(u8, [0, 1])))
-            self.assertEqual(int(u8[0].sum()), 3)
-            raw2d = mf.generate_mask(4, 64, 8)
-            self.assertEqual(raw2d.dtype, np.float32)
-            self.assertTrue(np.all(np.isin(raw2d, [0.0, 1.0])))
+        m = generate_gro_mask(4, 8, 64, acceleration=8, seed=123, augment=True, acs_lines=4, calib_lines=4)
+        self.assertEqual(m.dtype, torch.float32)
+        self.assertEqual(set(torch.unique(m).tolist()), {0.0, 1.0})
+        self.assertTrue(torch.all((m[:, 0, 0, :] > 0).sum(dim=-1) == 8))
 
     def test_train_val_test_masks_binary_budget_and_actual_acceleration(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -99,7 +97,7 @@ class TestPhase1MaskSensAndGradientChecks(unittest.TestCase):
             for i in range(3):
                 _write_consistent_h5(root / f'vol_{i}.h5', seed=100 + i, t=5, c=2, h=32, w=64)
             manifest = Path(tmp) / 'splits' / 'split_manifest.json'
-            prepare_dataset(root, manifest, seed=42, acceleration=8, calib_lines=16, smooth_sigma=2.0)
+            prepare_dataset(root, manifest, seed=42, acceleration=8, acs_lines=4, calib_lines=4, smooth_sigma=2.0)
             loaded = load_split_manifest(manifest, root)
             for split in ('train', 'val', 'test'):
                 self.assertEqual(len(loaded[split]), 1)
@@ -109,7 +107,7 @@ class TestPhase1MaskSensAndGradientChecks(unittest.TestCase):
                     epochs.append(None)  # fixed val/test-style mask also checked on train files
                     for ep in epochs:
                         seed = mask_seed_for_volume(42, sample.volume_id, epoch=ep)
-                        m = generate_gro_mask(5, 32, 64, acceleration=8, seed=seed)
+                        m = generate_gro_mask(5, 32, 64, acceleration=8, seed=seed, acs_lines=4, calib_lines=4)
                         self.assertEqual(m.dtype, torch.float32)
                         self.assertEqual(m.shape, (5, 1, 32, 64))
                         self.assertTrue(torch.isfinite(m).all())
@@ -159,7 +157,7 @@ class TestPhase1MaskSensAndGradientChecks(unittest.TestCase):
 
     def test_sens_rss_after_smoothing_scale_equivariance_and_verbose_acs(self):
         y = _rand_complex((3, 4, 32, 64), seed=101)
-        mask = generate_gro_mask(3, 32, 64, acceleration=8, seed=17).to(DEVICE)
+        mask = generate_gro_mask(3, 32, 64, acceleration=8, seed=17, acs_lines=4, calib_lines=4).to(DEVICE)
         mask_before = mask.clone()
 
         buf = io.StringIO()
@@ -229,7 +227,7 @@ class TestPhase1MaskSensAndGradientChecks(unittest.TestCase):
         re = torch.randn((1, 2, 32, 32), generator=gen).to(DEVICE).detach().requires_grad_(True)
         im = torch.randn((1, 2, 32, 32), generator=gen).to(DEVICE).detach().requires_grad_(True)
         y_in = torch.complex(re, im)
-        mask = generate_gro_mask(1, 32, 32, acceleration=4, seed=3).to(DEVICE)
+        mask = generate_gro_mask(1, 32, 32, acceleration=4, seed=3, acs_lines=4, calib_lines=4).to(DEVICE)
         sens = torch.ones((1, 2, 32, 32), dtype=torch.complex64, device=DEVICE) / math.sqrt(2.0)
         x_out, _ = model.step(y_in, mask, sens, state=None, frame_id=0, valid=True, sequence_id=0)
         loss = x_out.abs().mean()
@@ -242,7 +240,7 @@ class TestPhase1MaskSensAndGradientChecks(unittest.TestCase):
 
         # CG forward/backward gradient check through SENSE normal operator.
         sens2 = _rand_complex((1, 2, 16, 16), seed=203)
-        m2 = (generate_gro_mask(1, 16, 16, acceleration=2, seed=5).to(DEVICE) > 0).float()
+        m2 = (generate_gro_mask(1, 16, 16, acceleration=2, seed=5, acs_lines=4, calib_lines=4).to(DEVICE) > 0).float()
         lam = 0.1
 
         def normal_op(v):
@@ -300,7 +298,7 @@ class TestPhase1MaskSensAndGradientChecks(unittest.TestCase):
         target_mag = full_k.abs().sum(dim=1)
         sample = types.SimpleNamespace(kspace=full_k, target_mag=target_mag, volume_id='causal_spec_vol')
         cfg = load_config(CONFIG_FILE, [
-            'data.acceleration=8', 'data.calib_lines=16', 'data.sens_smooth_sigma=2.0',
+            'data.acceleration=8', 'data.acs_lines=4', 'data.calib_lines=4', 'data.sens_smooth_sigma=2.0',
             'data.max_frames=4',
         ])
         y1, m1, s1, target1 = prepare_tensors(sample, cfg, DEVICE, epoch=None)
@@ -451,11 +449,11 @@ class TestOperatorsCgAndDiagnostics(unittest.TestCase):
         self.assertAlmostEqual(diag['measurement_relative_residual_energy_ratio'], float(ratio), places=5)
 
     def test_gro_mask_split_and_prepare_dataset(self):
-        m1 = generate_gro_mask(4, 64, 128, acceleration=8, seed=7)
-        m2 = generate_gro_mask(4, 64, 128, acceleration=8, seed=7)
+        m1 = generate_gro_mask(4, 64, 128, acceleration=4, seed=7)
+        m2 = generate_gro_mask(4, 64, 128, acceleration=4, seed=7)
         self.assertEqual(m1.shape, (4, 1, 64, 128))
         self.assertTrue(torch.equal(m1, m2))
-        self.assertEqual(int(m1[0, 0, 0].sum().item()), 128 // 8)
+        self.assertEqual(int(m1[0, 0, 0].sum().item()), 128 // 4)
         self.assertFalse(torch.equal(m1[0, 0, 0], m1[1, 0, 0]))
         self.assertEqual(mask_seed_for_volume(42, 'a', epoch=None), mask_seed_for_volume(42, 'a', epoch=None))
         self.assertNotEqual(mask_seed_for_volume(42, 'a', epoch=None), mask_seed_for_volume(42, 'a', epoch=0))
@@ -477,12 +475,12 @@ class TestOperatorsCgAndDiagnostics(unittest.TestCase):
             for i in range(3):
                 _write_consistent_h5(root / f'vol_{i}.h5', seed=i, t=2, h=8, w=16)
             manifest = Path(tmp) / 'splits' / 'split_manifest.json'
-            res = prepare_dataset(root, manifest, acceleration=4, calib_lines=4, smooth_sigma=1.0)
+            res = prepare_dataset(root, manifest, acceleration=4, acs_lines=4, calib_lines=4, smooth_sigma=1.0)
             self.assertEqual(res['manifest']['counts'], {'train': 1, 'val': 1, 'test': 1})
             self.assertFalse(res['report']['patient_isolation']['patient_ids_available'])
             self.assertIn('volume', res['report']['patient_isolation']['limitation'])
             self.assertTrue(manifest.is_file())
-            reused = prepare_dataset(root, manifest, acceleration=4, calib_lines=4, smooth_sigma=1.0)
+            reused = prepare_dataset(root, manifest, acceleration=4, acs_lines=4, calib_lines=4, smooth_sigma=1.0)
             self.assertTrue(reused['reused'])
             self.assertIn('patient_isolation', reused['report'])
 
@@ -492,7 +490,8 @@ class TestOperatorsCgAndDiagnostics(unittest.TestCase):
         mask[1, 0, :, 4] = 1.0
         mask[1, 0, :, 6] = 1.0
         cov = acs_coverage(mask, calib_lines=8)
-        self.assertEqual(cov['acs_window'], [4, 12])
+        self.assertEqual(cov['acs_window'], [0, 16])
+        self.assertEqual(cov['calib_window'], [4, 12])
         self.assertEqual(cov['coverage_per_frame'], [1.0, 0.25])
         self.assertEqual(cov['complete_frames'], 1)
         self.assertEqual(cov['total_frames'], 2)
@@ -514,7 +513,7 @@ class TestOperatorsCgAndDiagnostics(unittest.TestCase):
             self.assertLess(info['ifft2c_vs_image_coil_rel_err'], 1e-5)
             self.assertLess(info['rss_vs_image_sos_rel_err'], 1e-5)
 
-            mask_full = generate_gro_mask(3, 32, 32, acceleration=4, seed=7).to(DEVICE)
+            mask_full = generate_gro_mask(3, 32, 32, acceleration=4, seed=7, acs_lines=4, calib_lines=4).to(DEVICE)
             kspace = sample.kspace.to(DEVICE)
             y, sens = prepare_observed_data(kspace, mask_full, calib_lines=8, smooth_sigma=1.0)
 
@@ -546,7 +545,7 @@ class TestOperatorsCgAndDiagnostics(unittest.TestCase):
             self.assertTrue(math.isfinite(full_diag['full_sense_vs_gt']['rel_l2']))
 
             # GT target scale never enters model inputs.
-            cfg = load_config(CONFIG_FILE, ['data.acceleration=4', 'data.calib_lines=8', 'data.sens_smooth_sigma=1.0'])
+            cfg = load_config(CONFIG_FILE, ['data.acceleration=4', 'data.acs_lines=4', 'data.calib_lines=4', 'data.sens_smooth_sigma=1.0'])
             y_a, mask_a, sens_a, target_a = prepare_tensors(sample, cfg, DEVICE, epoch=None)
             sample.target_mag = sample.target_mag * 100.0
             y_b, mask_b, sens_b, target_b = prepare_tensors(sample, cfg, DEVICE, epoch=None)
@@ -585,7 +584,7 @@ class TestOperatorsCgAndDiagnostics(unittest.TestCase):
             _write_consistent_h5(path, seed=21, t=3, c=2, h=32, w=32)
             sample = load_volume(path)
             full_k = _rand_complex((1, 3, 2, 32, 32), seed=22)
-            mask = generate_gro_mask(3, 32, 32, acceleration=4, seed=99).unsqueeze(0).to(DEVICE)
+            mask = generate_gro_mask(3, 32, 32, acceleration=4, seed=99, acs_lines=4, calib_lines=4).unsqueeze(0).to(DEVICE)
             y, sens = prepare_observed_data(full_k, mask, calib_lines=8, smooth_sigma=1.0)
             with torch.no_grad():
                 out_a = model.forward_sequence(y, mask, sens, sequence_id=7)

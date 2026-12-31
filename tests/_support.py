@@ -43,7 +43,7 @@ from streaming_chm.data import (
 )
 from streaming_chm.evaluation import run_evaluate, summarize_timing
 from streaming_chm.fft_sense import acs_sampling_coverage, fft2c, ifft2c, sense_adjoint, sense_forward
-from streaming_chm.gro import GRO, GROParam, GROMaskFunc
+from streaming_chm.gro import GRO, GROParam, generate_gro_acs_mask
 from streaming_chm.history import FrameHistory, StreamingState
 from streaming_chm.losses import (
     gradient_l1_loss, kspace_residual_terms, magnitude_l1_loss, per_frame_dc_loss,

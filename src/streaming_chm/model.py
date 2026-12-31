@@ -227,7 +227,7 @@ class StreamingCHM(nn.Module):
         # Shared encoder, independent decoder per cascade.
         self._sense_phase_cache: dict = {}
         self.encoder = UNetEncoder(
-            input_channels=self.input_channels,
+            input_channels=self._encoder_input_channels(),
             encoder_channels=self.encoder_channels,
             num_pool_layers=self.num_pool_layers,
             normalization=self.normalization,
@@ -456,6 +456,19 @@ class StreamingCHM(nn.Module):
         mag = x.abs().to(torch.float32).unsqueeze(1)
         return mag / scale_f
 
+    @property
+    def history_is_image(self) -> bool:
+        return False
+
+    def _encoder_input_channels(self) -> int:
+        return self.input_channels
+
+    def _cascade_encoder_input(self, x, scale, slots):
+        return self._build_encoder_input(x, scale)
+
+    def _history_feature(self, x, scale):
+        return self.encoder.encode_bottleneck(self._build_encoder_input(x, scale))
+
     @staticmethod
     def state_has_usable_history(state: StreamingState | None, lag: int = 0) -> bool:
         if state is None or not state.histories:
@@ -518,12 +531,13 @@ class StreamingCHM(nn.Module):
             valid_flags = self._normalize_valid(valid, batch, y_t.device)
             valid_list = [bool(v) for v in valid_flags.detach().to('cpu').tolist()]
         seq_ids = self._normalize_sequence_ids(sequence_id, batch)
-        use_chm_effective = bool(self.history_enabled and not bypass_chm)
-        capacity = self.history_length if use_chm_effective else 0
-        lag = int(history_lag) if use_chm_effective else 0
-        store_capacity = capacity + lag if use_chm_effective else 0
+        use_history = bool(self.history_enabled and not bypass_chm)
+        use_chm_effective = bool(self.use_chm and use_history)
+        capacity = self.history_length if use_history else 0
+        lag = int(history_lag) if use_history else 0
+        store_capacity = capacity + lag if use_history else 0
 
-        if use_chm_effective:
+        if use_history:
             if state is None:
                 state = StreamingState(capacity=store_capacity)
             if state.batch_size not in (0, batch):
@@ -611,7 +625,7 @@ class StreamingCHM(nn.Module):
         chm_stats_by_cascade: dict[int, dict] = {}
         last_z = x
         for k in range(self.num_cascades):
-            enc_input = self._build_encoder_input(x, scale)
+            enc_input = self._cascade_encoder_input(x, scale, slots)
             bottleneck, skips = self.encoder(enc_input)
             feat = bottleneck
             if use_chm_effective and slots is not None and k in self._chm_map:
@@ -648,13 +662,12 @@ class StreamingCHM(nn.Module):
                 x = complex_cg(normal_op, rhs=rhs, x0=z, steps=self.cg_iterations)
                 last_z = z
 
-        if use_chm_effective and capacity > 0:
+        if use_history and capacity > 0:
             if any(valid_list):
                 # Shared encoder history write: final CG output encoded with the
                 # same representation and normalization, detached, pushed once.
                 with torch.no_grad():
-                    final_input = self._build_encoder_input(x.detach(), scale)
-                    final_feat = self.encoder.encode_bottleneck(final_input)
+                    final_feat = self._history_feature(x.detach(), scale)
                 final_feat = final_feat.detach()
                 new_state = snapshot
                 for i in range(batch):
